@@ -43,8 +43,10 @@ def get_list_in_chunks(input_list, num_items_in_each_chunk=5000):
 
 
 class DB:
-    def __init__(self, db_path, client_version, new_database=False, ignore_version=False, skip_rowid_prepend=False, run=terminal.Run(), progress=terminal.Progress()):
+    def __init__(self, db_path, client_version, new_database=False, ignore_version=False, read_only=False, skip_rowid_prepend=False,
+                 run=terminal.Run(), progress=terminal.Progress()):
         self.db_path = db_path
+        self.read_only = read_only
         self.version = None
 
         self.run = run
@@ -65,7 +67,11 @@ class DB:
         if new_database and os.path.exists(self.db_path):
             os.remove(self.db_path)
 
-        self.check_if_db_writable()
+        if self.read_only and new_database:
+            raise ConfigError("One cannot create a new database that is read-only.")
+
+        if not self.read_only:
+            self.check_if_db_writable()
 
         try:
             self.conn = sqlite3.connect(self.db_path)
@@ -77,6 +83,8 @@ class DB:
         self.cursor = self.conn.cursor()
 
         self.table_names_in_db = self.get_table_names()
+
+        self.db_connected = True
 
         if new_database:
             self.create_self()
@@ -103,6 +111,23 @@ class DB:
                                   "should add a unique entry id for its contents upon retrieval as a dictionary. The following tables "
                                   "in this database do not satisfy that: '%s'. You can solve this problem by adding an entry into that "
                                   "dictionary." % (', '.join(bad_tables)))
+
+
+    def __enter__(self):
+        return self
+
+
+    def __exit__(self, *args):
+        self.disconnect()
+
+
+    def _not_if_read_only(func):
+        def inner(self, *args, **kwargs):
+            if self.read_only:
+                raise ConfigError(f"Cannot call `DB.{func.__name__}` in read-only instance")
+            else:
+                return func(self, *args, **kwargs)
+        return inner
 
 
     def get_version(self):
@@ -136,15 +161,18 @@ class DB:
             raise ConfigError("Database is not writable.")
 
 
+    @_not_if_read_only
     def create_self(self):
         self._exec('''CREATE TABLE self (key text, value text)''')
 
 
+    @_not_if_read_only
     def drop_table(self, table_name):
         """Delete a table in the database if it exists"""
         self._exec('''DROP TABLE IF EXISTS %s;''' % table_name)
 
 
+    @_not_if_read_only
     def create_table(self, table_name, fields, types):
         if len(fields) != len(types):
             raise ConfigError("create_table: The number of fields and types has to match.")
@@ -155,27 +183,32 @@ class DB:
         self.table_names_in_db = self.get_table_names()
 
 
+    @_not_if_read_only
     def set_version(self, version):
         self.set_meta_value('version', version)
         self.commit()
 
 
+    @_not_if_read_only
     def set_meta_value(self, key, value):
         self.remove_meta_key_value_pair(key)
         self._exec('''INSERT INTO self VALUES(?,?)''', (key, value,))
         self.commit()
 
 
+    @_not_if_read_only
     def remove_meta_key_value_pair(self, key):
         self._exec('''DELETE FROM self WHERE key="%s"''' % key)
         self.commit()
 
 
+    @_not_if_read_only
     def update_meta_value(self, key, value):
         self.remove_meta_key_value_pair(key)
         self.set_meta_value(key, value)
 
 
+    @_not_if_read_only
     def copy_paste(self, table_name, source_db_path, append=False):
         """Copy `table_name` data from another database (`source_db_path`) into yourself
 
@@ -257,11 +290,25 @@ class DB:
 
 
     def disconnect(self):
-        self.conn.commit()
-        self.conn.close()
+        if self.db_connected:
+            self.conn.commit()
+            self.conn.close()
+            self.db_connected = False
+        else:
+            # it is already disconnected
+            pass
 
 
     def _exec(self, sql_query, value=None):
+        """Execute an arbitrary sql statement
+
+        Notes
+        =====
+        - This is a private method, and so it is presumed whoever uses it knows what they are doing.
+          For this reason, it is not decorated with _not_if_read_only. It is therefore possible to write
+          to the DB using this method, even with self.read_only = True
+        """
+
         if value:
             ret_val = self.cursor.execute(sql_query, value)
         else:
@@ -272,6 +319,15 @@ class DB:
 
 
     def _exec_many(self, sql_query, values):
+        """Execute many sql statements
+
+        Notes
+        =====
+        - This is a private method, and so it is presumed whoever uses it knows what they are doing.
+          For this reason, it is not decorated with _not_if_read_only. It is therefore possible to write
+          to the DB using this method, even with self.read_only = True
+        """
+
         chunk_counter = 0
         for chunk in get_list_in_chunks(values):
             if anvio.DEBUG:
@@ -287,17 +343,20 @@ class DB:
         return True
 
 
+    @_not_if_read_only
     def insert(self, table_name, values=()):
         query = '''INSERT INTO %s VALUES (%s)''' % (table_name, ','.join(['?'] * len(values)))
         return self._exec(query, values)
 
 
+    @_not_if_read_only
     def insert_many(self, table_name, entries=None):
         if len(entries):
             query = '''INSERT INTO %s VALUES (%s)''' % (table_name, ','.join(['?'] * len(entries[0])))
             return self._exec_many(query, entries)
 
 
+    @_not_if_read_only
     def insert_rows_from_dataframe(self, table_name, dataframe, raise_if_no_columns=True):
         """Insert rows from a dataframe
 
@@ -367,7 +426,7 @@ class DB:
 
     def is_table_exists(self, table_name):
         if table_name not in self.table_names_in_db:
-            raise ConfigError(f"The database at {self.db_path} does seem to have a table `{table_name}` :/ "
+            raise ConfigError(f"The database at {self.db_path} does not seem to have a table named `{table_name}` :/ "
                               f"Here is a list of table names this database knows: {', '.join(self.table_names_in_db)}")
 
 
@@ -399,6 +458,7 @@ class DB:
         return response.fetchall()[0][0]
 
 
+    @_not_if_read_only
     def remove_some_rows_from_table(self, table_name, where_clause):
         self.is_table_exists(table_name)
 
@@ -625,18 +685,18 @@ class DB:
                                     "errors and you wish to contact us for that, please don't forget to mention that you did try "
                                     "to fix your sad tables.", mc="green")
                 else:
-                    raise ConfigError("This is one of the core functions of anvi'o you never want to hear from, but there seems "
-                                      "to be something wrong with the table '%s' that you are trying to read from. While there "
-                                      "are %d items in this table, there are only %d unique keys, which means some of them are "
-                                      "going to be overwritten when this function creates a final dictionary of data to return. "
-                                      "This often happens when the user runs multiple processes in parallel that tries to write "
-                                      "to the same table. For instance, running a separate instance of `anvi-run-hmms` on the same "
-                                      "contigs database with different HMM profiles. Anvi'o is very sad for not handling this "
-                                      "properly, but such database tables need fixin' before things can continue :( If you would "
-                                      "like anvi'o to try to fix this, please run the same command you just run with the flag "
-                                      "`--fix-sad-tables`. If you do that it is a great idea to backup your original database "
-                                      "and then very carefully check the results to make sure things do not look funny." \
-                                                    % (table_name, len(rows), len(unique_keys)))
+                    raise ConfigError(f"This is one of the core functions of anvi'o you never want to hear from, but there seems "
+                                      f"to be something wrong with the table {table_name} (in the database at '{self.db_path}') "
+                                      f"that you are trying to read from. While there are {len(rows)} items in this table, there "
+                                      f"are only {len(unique_keys)} unique keys, which means some of them are going to be overwritten "
+                                      f"when this function creates a final dictionary of data to return. This only happens when the "
+                                      f"user (or their fancy workflow) runs multiple instances of `anvi-run-hmms` on the same "
+                                      f"contigs database with different HMM profiles. Anvi'o is very sad for not handling this "
+                                      f"properly, but such database tables need fixin' before things can continue :( If you would "
+                                      f"like anvi'o to try to fix this, please run the same command you just run with the flag "
+                                      f"`--fix-sad-tables`. If you do that it is a great idea to backup your original database "
+                                      f"and then very carefully check the results to make sure things do not look funny. If you want "
+                                      f"things to go parallel and fast, please consider using the anvi'o snakemake workflows.")
 
         #
         # SAD TABLES END

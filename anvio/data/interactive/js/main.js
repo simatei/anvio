@@ -76,6 +76,10 @@ var sequences_available = false;
 var load_full_state = false;
 var bbox;
 
+var a_display_is_drawn = false;
+var max_branch_support_value_seen = null;
+var min_branch_support_value_seen = null;
+
 var request_prefix = getParameterByName('request_prefix');
 //---------------------------------------------------------
 //  Init
@@ -111,7 +115,7 @@ $(document).ready(function() {
         "onclick": null,
         "showDuration": "500",
         "hideDuration": "2000",
-        "timeOut": "6000",
+        "timeOut": "12000",
         "extendedTimeOut": "1000",
         "showEasing": "swing",
         "hideEasing": "linear",
@@ -148,6 +152,23 @@ $(document).ready(function() {
     });
 
     $('#grid_color').colpick({
+        layout: 'hex',
+        submit: 0,
+        colorScheme: 'light',
+        onChange: function(hsb, hex, rgb, el, bySetColor) {
+            $(el).css('background-color', '#' + hex);
+            $(el).attr('color', '#' + hex);
+
+            if (!bySetColor) $(el).val(hex);
+        },
+        onHide: function() {
+            emit('bin-settings-changed');
+        }
+    }).keyup(function() {
+        $(this).colpickSetColor(this.value);
+    });
+
+    $('#inverse_color').colpick({
         layout: 'hex',
         submit: 0,
         colorScheme: 'light',
@@ -315,8 +336,15 @@ function initData() {
                     }
                  });
             }
-        }
+        }, error:function(response) {console.log(response);}
+
     });
+
+    // hide support value params on onready -- there is probably a better place to do this?
+    $('#support_value_params').hide()
+    $('#support_color_range_param').hide()
+    $('#show_symbol_options').hide()
+    $('#show_font_size').hide()
 }
 
 function switchUserInterfaceMode(project, title) {
@@ -1187,21 +1215,20 @@ function buildLayersTable(order, settings)
                     // set default categorical layer type to 'text'
                     // if there are more than 11 unique values and leaf count is less than 300
                     // 301 because layerdata has one extra row for the titles
-                    if (layerdata.length <= 301)
+                    console.log(layerdata.length);
+                    var _unique_items = [];
+                    for (var _pos = 1; _pos < layerdata.length; _pos++)
                     {
-                        var _unique_items = [];
-                        for (var _pos = 1; _pos < layerdata.length; _pos++)
-                        {
-                            if (_unique_items.indexOf(layerdata[_pos][layer_id]) === -1)
-                                _unique_items.push(layerdata[_pos][layer_id]);
+                        if (_unique_items.indexOf(layerdata[_pos][layer_id]) === -1)
+                            _unique_items.push(layerdata[_pos][layer_id]);
 
-                            if (_unique_items.length > 11) {
-                                height = '0';
-                                type = 'text';
-                                // we have at least one text layer, we can show max font size input
-                                $('.max-font-size-input').show();
-                                break;
-                            }
+                        if (_unique_items.length > 20) {
+                            toastr.info("Too many categorical values for the layer '" + layer_name + "' to be shown in colors, switching to text.");
+                            height = '0';
+                            type = 'text';
+                            // we have at least one text layer, we can show max font size input
+                            $('.max-font-size-input').show();
+                            break;
                         }
                     }
                 }
@@ -1428,6 +1455,11 @@ function serializeSettings(use_layer_names) {
     state['edge-normalization'] = $('#edge_length_normalization').is(':checked');
     state['custom-layer-margin'] = $('#custom_layer_margin').is(':checked');
     state['show-grid-for-bins'] = $('#show_grid_for_bins').is(':checked');
+    state['show-shade-for-bins'] = $('#show_shade_for_bins').is(':checked'); 
+    state['shade-fill-opacity'] = $('#shade_fill_opacity').val();
+    state['invert-shade-for-bins'] = $('#invert_shade_for_bins').is(':checked');
+    state['inverse-fill-opacity'] = $('#inverse_fill_opacity').val();
+    state['inverse-color'] = $('#inverse_color').attr('color')
     state['grid-color'] = $('#grid_color').attr('color');
     state['grid-width'] = $('#grid_width').val();
     state['samples-order'] = $('#samples_order').val();
@@ -1442,6 +1474,18 @@ function serializeSettings(use_layer_names) {
     state['background-opacity'] = $('#background_opacity').val();
     state['max-font-size-label'] = $('#max_font_size_label').val();
     state['draw-guide-lines'] = $('#draw_guide_lines').val();
+    state['state-name'] = current_state_name;
+    //
+    // grab support value user input, store in state
+    state['show-support-values'] = $('#support_value_checkbox').is(':checked')
+    state['support-range-low'] = $('#support_range_low').val()
+    state['support-range-high'] = $('#support_range_high').val()
+    state['support-display-symbol'] = $('#support_display_symbol').is(':checked')
+    state['support-symbol-invert'] = $('#support_invert_symbol').is(':checked')
+    state['support-display-number'] = $('#support_display_number').is(':checked')
+    state['support-symbol-size'] = $('#support_symbol_size').val()
+    state['support-symbol-color'] = $('#support_symbol_color').attr('color')
+    state['support-font-size'] = $('#support_font_size').val()
 
     // sync views object and layers table
     syncViews();
@@ -1581,7 +1625,6 @@ function drawTree() {
                 // last_settings used in export svg for layer information,
                 // we didn't use "settings" sent to draw_tree because draw_tree updates layer's min&max
                 last_settings = serializeSettings();
-
                 bins.RedrawBins();
 
                 $('#btn_draw_tree').prop('disabled', false);
@@ -1592,6 +1635,9 @@ function drawTree() {
                     $('#tree-radius-container').show();
                     $('#tree-radius').val(Math.max(VIEWER_HEIGHT, VIEWER_WIDTH));
                 }
+
+                a_display_is_drawn = true;
+
                 waitingDialog.hide();
             },
         });
@@ -2370,7 +2416,14 @@ function processState(state_name, state) {
             views[view_key] = {};
             for (let key in state['views'][view_key])
             {
-                if (!load_full_state && mode == 'refine' && sample_names.indexOf(key) > -1) {
+                // the if statement below is an important one. this if statement enables min/max values for a given layer
+                // to NOT BE READ from the state file if we are in refine mode. this prevents min/max values that were set
+                // for the ENTIRE profile database to not influence a single bin. it can be turned off if the user passes
+                // --load-full-state to the program anvi-refine. but while this is a great feature for views where data,
+                // points represent coverage data, it is absulutely useless for the `detection` view. if the view is
+                // detection, we actually would like to apply the global detection settings by default without expecting
+                // the user to pass the --load-full-state flag.
+                if (!load_full_state && mode == 'refine' && sample_names.indexOf(key) > -1 && view_key != 'detection') {
                     continue;
                 }
 
@@ -2482,6 +2535,21 @@ function processState(state_name, state) {
     if (state.hasOwnProperty('show-grid-for-bins')) {
         $('#show_grid_for_bins').prop('checked', state['show-grid-for-bins']).trigger('change');
     }
+    if (state.hasOwnProperty('show-shade-for-bins')) {
+        $('#show_shade_for_bins').prop('checked', state['show-shade-for-bins']).trigger('change'); 
+    }
+    if (state.hasOwnProperty('shade-fill-opacity')){
+        $('#shade_fill_opacity').val(state['shade-fill-opacity']); 
+    }
+    if (state.hasOwnProperty('invert-shade-for-bins')){
+        $('#invert_shade_for_bins').prop('checked', state['invert-shade-for-bins']);
+    }
+    if (state.hasOwnProperty('inverse-fill-opacity')){
+        $('#inverse_fill_opacity').val(state['inverse-fill-opacity']);
+    }
+    if (state.hasOwnProperty('inverse-color')){
+        $('#inverse_color').attr('color', state['inverse-color']);
+    }
     if (state.hasOwnProperty('samples-edge-length-normalization')) {
         $('#samples_edge_length_normalization').prop('checked', state['samples-edge-length-normalization']);
     }
@@ -2499,6 +2567,45 @@ function processState(state_name, state) {
     }
     if (state.hasOwnProperty('begins-from-branch')) {
         $('#begins_from_branch').val(state['begins-from-branch'])
+    }
+
+    // bootstrap values
+    if (state.hasOwnProperty('show-support-values')){
+        $('#support_value_checkbox').prop('checked', state['show-support-values'])
+        if ($('#support_value_checkbox').is(':checked')){
+            $('#support_value_params').show()
+        }
+    }
+    if (state.hasOwnProperty('support-range-low')){
+        $('#support_range_low').val(state['support-range-low'])
+    }
+    if (state.hasOwnProperty('support-range-high')){
+        $('#support_range_high').val(state['support-range-high'])
+    }
+    if (state.hasOwnProperty('support-display-symbol')){
+        $('#support_display_symbol').prop('checked', state['support-display-symbol'])
+        if ($('#support_display_symbol').is(':checked')){
+            $('#show_symbol_options').show()
+        }
+    }
+    if (state.hasOwnProperty('support-symbol-invert')){
+        $('#support_invert_symbol').prop('checked', state['support-symbol-invert'])
+    }
+    if (state.hasOwnProperty('support-symbol-color')){
+        $('#support_symbol_color').attr('color', state['support-symbol-color'])
+        $('#support_symbol_color').css('background-color', state['support-symbol-color'])
+    }
+    if (state.hasOwnProperty('support-symbol-size')){
+        $('#support_symbol_size').val(state['support-symbol-size'])
+    }
+    if (state.hasOwnProperty('support-display-number')){
+        $('#support_display_number').prop('checked', state['support-display-number'])
+        if($('#support_display_number').is(':checked')){
+            $('#show_font_size').show()
+        }
+    }
+    if (state.hasOwnProperty('support-font-size')){
+        $('#support_font_size').val(state['support-font-size'])
     }
 
     // reload layers
@@ -2774,6 +2881,29 @@ function showGenePopup(element, gene_callers_id) {
                 $(element).popover('show');
             }
     });
+}
+
+function checkMaxSupportValueSeen() {
+    if (max_branch_support_value_seen == null){
+        if (a_display_is_drawn){
+            // a display is drawn, but `max_branch_support_value_seen` is zero, which means
+            // there is no dendrogram here. probably the user used a linear order.
+            $('#max_branch_support_value_seen_is_zero_warning').show();
+            $('#support_value_checkbox').prop("checked", false);
+        } else {
+            // we know nothing Jon Snow.
+            return;
+        }
+    } else if (max_branch_support_value_seen == 0 && $('#support_value_checkbox').is(':checked')) {
+        // this means we alrady know min/max values for branch support (`max_branch_support_value_seen`
+        // is not `null`) but the max is zero. bad news.
+        $('#max_branch_support_value_seen_is_zero_warning').show();
+        $('#support_value_checkbox').prop("checked", false);
+    } else {
+        // set the min/max values since we clearly know them by now.
+        $('#support_range_low').val(min_branch_support_value_seen);
+        $('#support_range_high').val(max_branch_support_value_seen);
+    }
 }
 
 function toggleTaxonomyEstimation() {

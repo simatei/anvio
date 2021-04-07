@@ -3,11 +3,9 @@
 
 import os
 import io
-import gzip
 import shutil
 import glob
-from threading import Thread, Lock
-
+import multiprocessing
 
 import anvio
 import anvio.utils as utils
@@ -29,6 +27,7 @@ __email__ = "a.murat.eren@gmail.com"
 run = terminal.Run()
 progress = terminal.Progress()
 pp = terminal.pretty_print
+P = terminal.pluralize
 
 
 class HMMer:
@@ -88,7 +87,7 @@ class HMMer:
 
 
     def run_hmmer(self, source, alphabet, context, kind, domain, num_genes_in_model, hmm, ref, noise_cutoff_terms,
-                  desired_output='table', out_fmt='--tblout'):
+                  desired_output='table', hmmer_output_dir=None):
         """Run the program
 
         Parameters
@@ -123,13 +122,15 @@ class HMMer:
 
         desired_output : str OR list, 'table'
             HMMER programs have a couple of outputs. For the standard output (specified by the hmmer
-            program flag `-o`), pass 'standard'. For the tabular output (specified by the hmmer
-            program flag `--tblout` or `--domtblout`), pass 'table'. If you want to use both, pass
+            program flag `-o`), pass 'standard'. For the regular tabular output (specified by the hmmer
+            program flag `--tblout`), pass 'table'. For the domain tabular output (specified by the hmmer
+            program flag `--domtblout`), pass 'domtable'. If you want to use multiple, pass a tuple like
             ('standard', 'table')
 
-        out_fmt : str, '--tblout'
-            HMMer programs have different table output formats. For example, choose from --tblout or
-            --domtblout.
+        hmmer_output_dir : str
+            The path at which to store the HMMER output files, if desired. After all HMMER workers are
+            done and their partial output files have been combined into one (for each type), those combined
+            output files will be moved to this location.
         """
 
         target = ':'.join([alphabet, context])
@@ -147,11 +148,21 @@ class HMMer:
             desired_output = (desired_output, )
 
         for output in desired_output:
-            if output not in ['standard', 'table']:
+            if output not in ['standard', 'table', 'domtable']:
                 raise ConfigError("HMMer.run_hmmer :: Unknown desired_output, '%s'" % output)
 
-        if out_fmt not in ['--tblout', '--domtblout']:
-            raise ConfigError("HMMer.run_hmmer :: Unknown out_fmt, '%s'" % out_fmt)
+        if hmmer_output_dir:
+            if not os.path.exists(hmmer_output_dir):
+                filesnpaths.gen_output_directory(hmmer_output_dir)
+            else:
+                filesnpaths.is_output_dir_writable(hmmer_output_dir)
+                for output in desired_output:
+                    file_path = os.path.join(hmmer_output_dir, f"hmm.{output}")
+                    if filesnpaths.is_file_exists(file_path, dont_raise=True):
+                        raise ConfigError(f"The file {file_path} already exists, and anvi'o does not like to "
+                                          "to overwrite things. Please either remove the file or rename your "
+                                          "desired output.")
+
 
         self.run.warning('', header='HMM Profiling for %s' % source, lc='green')
         self.run.info('Reference', ref if ref else 'unknown')
@@ -165,6 +176,11 @@ class HMMer:
         self.run.info('Number of CPUs will be used for search', self.num_threads_to_use)
         if alphabet in ['DNA', 'RNA']:
             self.run.info('HMMer program used for search', 'nhmmscan')
+            if 'domtable' in desired_output:
+                raise ConfigError("Oh, dear. Someone (probably a programmer) has requested domain table output from "
+                                  f"the run_hmmer() function when the alphabet is {alphabet}. Sadly, this will not "
+                                  "work because that alphabet requires the use of `nhmmscan`, which does not have "
+                                  "the --domtblout parameter.") 
         else:
             self.run.info('HMMer program used for search', self.program_to_use)
 
@@ -175,77 +191,148 @@ class HMMer:
         self.verify_hmmpress_output(hmm)
 
         workers = []
+        manager = multiprocessing.Manager() # this dude holds the shared objects that will be modified by workers
+        ret_value_queue = manager.Queue(maxsize=self.num_threads_to_use)
+        output_queue = manager.Queue()
 
         # Holds buffer and write lock for each output
         merged_files_dict = {}
         for output in desired_output:
-            merged_files_dict[output] = {'buffer': io.StringIO(), 'lock': Lock()}
+            merged_files_dict[output] = {'buffer': io.StringIO(), 'lock': manager.Lock()}
 
         num_parts = len(self.target_files_dict[target])
         cores_per_process = 1
         if num_parts < self.num_threads_to_use:
             cores_per_process = self.num_threads_to_use // num_parts
 
-            self.run.warning("You requested %s cores but there were only %s entries in the fasta for the target '%s'. "
-                             "Anvi'o will use %s process with %s cores each instead. I hope thats okay for you. " %
-                             (str(self.num_threads_to_use), str(num_parts), target, str(num_parts), cores_per_process))
+            self.run.warning(f"You requested {P('core', self.num_threads_to_use)} but there were only {P('sequence', num_parts)} "
+                             f"in the FASTA file for the target '{target}'. Anvi'o will use {P('process', num_parts, sfp='es')} "
+                             f"with {P('core', cores_per_process)} instead. And that's that.")
+            self.num_threads_to_use = num_parts
 
         if alphabet in ['DNA', 'RNA'] and self.program_to_use == 'hmmsearch':
             self.run.warning("You requested to use the program `%s`, but because you are working with %s sequences Anvi'o will use `nhmmscan` instead. "
                              "We hope that is alright." % (self.program_to_use, alphabet))
+
 
         thread_num = 0
         for partial_input_file in self.target_files_dict[target]:
             log_file = partial_input_file + '_log'
             output_file = partial_input_file + '_output'
             table_file = partial_input_file + '_table'
+            if 'domtable' in desired_output:
+                domtable_file = partial_input_file + '_domtable'
+            else:
+                domtable_file = None
 
             self.run.info('Log file for thread %s' % thread_num, log_file)
             thread_num += 1
 
             if noise_cutoff_terms:
-                cmd_line = ['nhmmscan' if alphabet in ['DNA', 'RNA'] else self.program_to_use,
-                            '-o', output_file, *noise_cutoff_terms.split(),
-                            '--cpu', cores_per_process,
-                            out_fmt, table_file,
-                            hmm, partial_input_file]
+                if 'domtable' in desired_output:
+                    cmd_line = ['nhmmscan' if alphabet in ['DNA', 'RNA'] else self.program_to_use,
+                                '-o', output_file, *noise_cutoff_terms.split(),
+                                '--cpu', cores_per_process,
+                                '--tblout', table_file,
+                                '--domtblout', domtable_file,
+                                hmm, partial_input_file]
+                else:
+                    cmd_line = ['nhmmscan' if alphabet in ['DNA', 'RNA'] else self.program_to_use,
+                                '-o', output_file, *noise_cutoff_terms.split(),
+                                '--cpu', cores_per_process,
+                                '--tblout', table_file,
+                                hmm, partial_input_file]
             else: # if we didn't pass any noise cutoff terms, here we don't include them in the command line
-                cmd_line = ['nhmmscan' if alphabet in ['DNA', 'RNA'] else self.program_to_use,
-                            '-o', output_file,
-                            '--cpu', cores_per_process,
-                            out_fmt, table_file,
-                            hmm, partial_input_file]
+                if 'domtable' in desired_output:
+                    cmd_line = ['nhmmscan' if alphabet in ['DNA', 'RNA'] else self.program_to_use,
+                                '-o', output_file,
+                                '--cpu', cores_per_process,
+                                '--tblout', table_file,
+                                '--domtblout', domtable_file,
+                                hmm, partial_input_file]
+                else:
+                    cmd_line = ['nhmmscan' if alphabet in ['DNA', 'RNA'] else self.program_to_use,
+                                '-o', output_file,
+                                '--cpu', cores_per_process,
+                                '--tblout', table_file,
+                                hmm, partial_input_file]
 
-            t = Thread(target=self.hmmer_worker, args=(partial_input_file,
+            t = multiprocessing.Process(target=self.hmmer_worker, args=(partial_input_file,
                                                        cmd_line,
                                                        table_file,
                                                        output_file,
                                                        desired_output,
                                                        log_file,
-                                                       merged_files_dict))
+                                                       output_queue,
+                                                       ret_value_queue,
+                                                       domtable_file))
             t.start()
             workers.append(t)
 
         self.progress.new('Processing')
-        self.progress.update('Running %s in %d threads...' % (self.program_to_use, self.num_threads_to_use))
+        self.progress.update(f'Running {self.program_to_use} in {P("thread", self.num_threads_to_use)}...')
 
-        # Wait for all workers to finish.
+        finished_workers = 0
+        while finished_workers < self.num_threads_to_use:
+            try:
+                ret_value = ret_value_queue.get()
+
+                if isinstance(ret_value, Exception):
+                    # If thread returns an exception, we raise it and kill the main thread.
+                    raise ret_value
+
+                finished_workers += 1
+                if ret_value == 0:
+                    if anvio.DEBUG:
+                        self.run.info_single(f"{finished_workers} out of {self.num_threads_to_use} have finished")
+                else:
+                    raise ConfigError("An HMMER worker thread came back with an unexpected return value of {ret_value}. "
+                                      "Something is probably wrong, so you should contact a developer for help.")
+
+                # if worker finished successfully we can take its individual output file(s) and append them to the main file(s)
+                output_dict = output_queue.get()
+                for file_type, file in output_dict.items():
+                    main_file_buffer = merged_files_dict[file_type]['buffer']
+                    main_file_lock = merged_files_dict[file_type]['lock']
+                    worker_file = file
+                    if file_type == 'table':
+                        append_function = self.append_to_main_table_file
+                    elif file_type == 'standard':
+                        append_function = self.append_to_main_standard_file
+                    elif file_type == 'domtable':
+                        append_function = self.append_to_main_table_file
+
+                    append_function(main_file_buffer, worker_file, main_file_lock)
+
+            except KeyboardInterrupt:
+                self.run.info_single("HMMER driver received SIGINT, terminating all threads...", nl_before=2)
+                break
+
+            except Exception as worker_error:
+                # An exception was thrown in one of the threads so we kill all of them
+                self.progress.end()
+                self.run.warning("An exception was thrown in one of the worker threads (see output below for details).")
+                for worker in workers:
+                    worker.terminate()
+                raise worker_error
+
         for worker in workers:
-            worker.join()
-
-        self.progress.end()
+            worker.terminate()
 
         output_file_paths = []
         for output in desired_output:
-            output_file_path = os.path.join(tmp_dir, f"hmm.{output}")
+            if hmmer_output_dir:
+                output_file_path = os.path.join(hmmer_output_dir, f"hmm.{output}")
+            else:
+                output_file_path = os.path.join(tmp_dir, f"hmm.{output}")
 
             with open(output_file_path, 'w') as out:
                 merged_files_dict[output]['buffer'].seek(0)
                 out.write(merged_files_dict[output]['buffer'].read())
 
-            if output == 'table':
+            if output == 'table' or output == 'domtable':
                 num_raw_hits = filesnpaths.get_num_lines_in_file(output_file_path)
-                self.run.info('Number of raw hits', num_raw_hits)
+                self.run.info(f'Number of raw hits in {output} file', num_raw_hits, progress=self.progress)
                 output_file_path = output_file_path if num_raw_hits else None
 
             output_file_paths.append(output_file_path)
@@ -254,34 +341,42 @@ class HMMer:
 
         # Return output path as string if desired_output is len 1. Else return tuple of output paths
         output = output_file_paths[0] if len(output_file_paths) == 1 else tuple(output_file_paths)
+
         return output
 
 
     def hmmer_worker(self, partial_input_file, cmd_line, table_output_file, standard_output_file, desired_output, log_file,
-                     merged_files_dict):
+                     output_queue, ret_value_queue, domtable_output_file=None):
 
-        # First we run the command
-        utils.run_command(cmd_line, log_file)
+        try:
+            # First we run the command
+            utils.run_command(cmd_line, log_file)
 
-        if not os.path.exists(table_output_file) or not os.path.exists(standard_output_file):
-            self.progress.end()
-            raise ConfigError("Something went wrong with %s and it failed to generate the expected output :/ Fortunately "
-                              "we have this log file which should clarify the problem: '%s'. Please do not forget to include this "
-                              "file in your question if you were to seek help from the community." % (self.program_to_use, log_file))
+            if not os.path.exists(table_output_file) or not os.path.exists(standard_output_file) or \
+                                 (domtable_output_file and not os.path.exists(domtable_output_file)):
+                self.progress.end()
+                raise ConfigError("Something went wrong with %s and it failed to generate the expected output :/ Fortunately "
+                                  "we have this log file which should clarify the problem: '%s'. Please do not forget to include this "
+                                  "file in your question if you were to seek help from the community." % (self.program_to_use, log_file))
 
-        # Then we append the results to the main file(s)
-        for output in desired_output:
-            main_file_buffer = merged_files_dict[output]['buffer']
-            main_file_lock = merged_files_dict[output]['lock']
+            # Then we send the results back to the main thread to be appended to the main files
+            output_dict = {}
+            for output in desired_output:
+                if output == 'table':
+                    output_dict['table'] = table_output_file
+                elif output == 'standard':
+                    output_dict['standard'] = standard_output_file
+                elif output == 'domtable':
+                    output_dict['domtable'] = domtable_output_file
+            output_queue.put(output_dict)
 
-            if output == 'table':
-                worker_file = table_output_file
-                append_function = self.append_to_main_table_file
-            elif output == 'standard':
-                worker_file = standard_output_file
-                append_function = self.append_to_main_standard_file
+            # return value of 0 to indicate success
+            ret_value_queue.put(0)
 
-            append_function(main_file_buffer, worker_file, main_file_lock)
+        except Exception as e:
+            # This thread encountered an error. We send the error back to the main thread which
+            # will terminate the job.
+            ret_value_queue.put(e)
 
 
     def append_to_main_standard_file(self, merged_file_buffer, standard_output_file, buffer_write_lock):
@@ -305,7 +400,7 @@ class HMMer:
           >>> # model-specific thresholding:     GA cutoffs
           >>> # number of worker threads:        1
           >>> # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-          >>> 
+          >>>
 
           Additionally, there will be as many "[ok]"'s as there are threads, whereas in a proper
           output file there is only one that marks the EOF.

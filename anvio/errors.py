@@ -20,6 +20,9 @@ __status__ = "Development"
 
 
 def remove_spaces(text):
+    if not text:
+        return ""
+
     while True:
         if text.find("  ") > -1:
             text = text.replace("  ", " ")
@@ -72,6 +75,13 @@ class ConfigError(AnvioError):
     def __init__(self, e=None):
         self.e = remove_spaces(e)
         self.error_type = 'Config Error'
+        AnvioError.__init__(self)
+
+
+class StupidHMMError(AnvioError):
+    def __init__(self, e=None):
+        self.e = remove_spaces(e)
+        self.error_type = 'Stupid HMM Error'
         AnvioError.__init__(self)
 
 

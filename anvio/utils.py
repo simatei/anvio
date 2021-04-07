@@ -23,10 +23,10 @@ import tracemalloc
 import configparser
 import urllib.request, urllib.error, urllib.parse
 
-import itertools as it
 import numpy as np
 import pandas as pd
 import Bio.PDB as PDB
+import itertools as it
 
 from numba import jit
 from collections import Counter
@@ -39,9 +39,10 @@ import anvio.fastalib as u
 import anvio.constants as constants
 import anvio.filesnpaths as filesnpaths
 
-from anvio.terminal import Run, Progress, SuppressAllOutput, get_date, TimeCode
+from anvio.dbinfo import DBInfo as dbi
 from anvio.errors import ConfigError, FilesNPathsError
 from anvio.sequence import Composition
+from anvio.terminal import Run, Progress, SuppressAllOutput, get_date, TimeCode, pluralize
 
 with SuppressAllOutput():
     from ete3 import Tree
@@ -220,10 +221,33 @@ def get_predicted_type_of_items_in_a_dict(d, key):
 
     items = [x[key] for x in d.values()]
 
-    if(set(items) == set([None])):
-        # all items is of type None.
+    if not items:
+        # there is nothing to see here
         return None
 
+    try:
+        if(set(items) == set([None])):
+            # all items is of type None.
+            return None
+    except TypeError:
+        # this means we are working with an unhashable type.
+        # it is either list or dict. we will go through items
+        # and return the type of first item that is not None:
+        for item in items:
+            if item == None:
+                continue
+            else:
+                return type(item)
+
+        # the code should never come to this line since if everything
+        # was None that would have been captured by the try block and the
+        # exception would have never been thrown, but here is a final line
+        # just to be sure we are not moving on with the rest of the code
+        # if we entered into this block:
+        return None
+
+    # if we are here, it means not all items are None, and they are not of
+    # unhashable types (so they must be atomic types such as int, float, or str)
     not_float = False
     for item in items:
         try:
@@ -535,10 +559,10 @@ def multi_index_pivot(df, index = None, columns = None, values = None):
     output_df = output_df.assign(tuples_index = [tuple(i) for i in output_df[names].values])
     if isinstance(columns, list):
         output_df = output_df.assign(tuples_columns = [tuple(i) for i in output_df[columns].values])  # hashable
-        output_df = output_df.pivot(index = 'tuples_index', columns = 'tuples_columns', values = values) 
+        output_df = output_df.pivot(index = 'tuples_index', columns = 'tuples_columns', values = values)
         output_df.columns = pd.MultiIndex.from_tuples(output_df.columns, names = columns)  # reduced
     else:
-        output_df = output_df.pivot(index = 'tuples_index', columns = columns, values = values)    
+        output_df = output_df.pivot(index = 'tuples_index', columns = columns, values = values)
     output_df.index = pd.MultiIndex.from_tuples(output_df.index, names = names)
     return output_df
 
@@ -580,7 +604,7 @@ def store_dataframe_as_TAB_delimited_file(d, output_path, columns=None, include_
     return output_path
 
 
-def store_dict_as_TAB_delimited_file(d, output_path, headers=None, file_obj=None, key_header=None, keys_order=None, header_item_conversion_dict=None):
+def store_dict_as_TAB_delimited_file(d, output_path, headers=None, file_obj=None, key_header=None, keys_order=None, header_item_conversion_dict=None, do_not_close_file_obj=False):
     """Store a dictionary of dictionaries as a TAB-delimited file.
 
     Parameters
@@ -600,6 +624,8 @@ def store_dict_as_TAB_delimited_file(d, output_path, headers=None, file_obj=None
         The header for the first column ('key' if None)
     header_item_conversion_dict: dictionary
         To replace the column names at the time of writing.
+    do_not_close_file_obj: boolean
+        If True, file object will not be closed after writing the dictionary to the file
 
     Returns
     =======
@@ -630,10 +656,11 @@ def store_dict_as_TAB_delimited_file(d, output_path, headers=None, file_obj=None
         header_text = '\t'.join(headers)
 
     if anvio.AS_MARKDOWN:
-        f.write(f"|%s|\n" % header_text.replace('\t', '|'))
+        tab = '\t'
+        f.write(f"|{header_text.replace(tab, '|')}|\n")
         f.write(f"|{':--|' + '|'.join([':--:'] * (len(headers[1:])))}|\n")
     else:
-        f.write('%s\n' % header_text)
+        f.write(f"{header_text}\n")
 
     if not keys_order:
         keys_order = sorted(d.keys())
@@ -670,7 +697,8 @@ def store_dict_as_TAB_delimited_file(d, output_path, headers=None, file_obj=None
         else:
             f.write('%s\n' % '\t'.join(line))
 
-    f.close()
+    if not do_not_close_file_obj:
+        f.close()
 
     return output_path
 
@@ -1040,6 +1068,94 @@ def apply_and_concat(df, fields, func, column_names, func_args=tuple([])):
     return pd.concat((df, df2), axis=1, sort=True)
 
 
+def run_functional_enrichment_stats(functional_occurrence_stats_input_file_path, enrichment_output_file_path=None, run=run, progress=progress):
+    """This function runs the enrichment analysis implemented by Amy Willis.
+
+    Since the enrichment analysis is an R script, we interface with that program by
+    producing a compatible input file first, and then calling this function from various
+    places in the anvi'o code.
+
+    Parameters
+    ==========
+    functional_occurrence_stats_input_file_path, str file path
+        This is the primary input file for the R script, `anvi-script-enrichment-stats`.
+        For the most up-do-date file header, please see the header section of the R
+        script.
+    enrichment_output_file_path, str file path
+        An optional output file path for the enrichment analysis.
+
+    Returns
+    =======
+    enrichment_output: dict
+        The enrichment analysis results
+    """
+
+    # sanity check for R packages
+    package_dict = get_required_packages_for_enrichment_test()
+    check_R_packages_are_installed(package_dict)
+
+    # make sure the input file path is a TAB delmited file that exists.
+    filesnpaths.is_file_tab_delimited(functional_occurrence_stats_input_file_path)
+
+    if not enrichment_output_file_path:
+        enrichment_output_file_path = filesnpaths.get_temp_file_path()
+    elif filesnpaths.is_file_exists(enrichment_output_file_path, dont_raise=True):
+        raise ConfigError(f"The file {enrichment_output_file_path} already exists and anvi'o doesn't like to overwrite it :/"
+                           "Please either delete the existing file, or provide another file path before re-running this "
+                           "program again.")
+
+    log_file_path = filesnpaths.get_temp_file_path()
+
+    run.warning(None, header="AMY's ENRICHMENT ANALYSIS 🚀", lc="green")
+    run.info("Functional occurrence stats input file path: ", functional_occurrence_stats_input_file_path)
+    run.info("Functional enrichment output file path: ", enrichment_output_file_path)
+    run.info("Temporary log file (use `--debug` to keep): ", log_file_path, nl_after=2)
+
+    # run enrichment script
+    progress.new('Functional enrichment analysis')
+    progress.update("Running Amy's enrichment")
+    run_command(['anvi-script-enrichment-stats',
+                 '--input', f'{functional_occurrence_stats_input_file_path}',
+                 '--output', f'{enrichment_output_file_path}'], log_file_path)
+    progress.end()
+
+    if not filesnpaths.is_file_exists(enrichment_output_file_path, dont_raise=True):
+        raise ConfigError(f"Something went wrong during the functional enrichment analysis :( We don't "
+                          f"know what happened, but this log file could contain some clues: {log_file_path}")
+
+    if filesnpaths.is_file_empty(enrichment_output_file_path):
+        raise ConfigError(f"Something went wrong during the functional enrichment analysis :( "
+                          f"An output file was created, but it was empty... We hope that this "
+                          f"log file offers some clues: {log_file_path}")
+
+    # if everything went okay, we remove the log file
+    if anvio.DEBUG:
+        run.warning(f"Due to the `--debug` flag, anvi'o keeps the log file at '{log_file_path}'.", lc='green', header="JUST FYI")
+    else:
+        os.remove(log_file_path)
+
+    enrichment_stats = get_TAB_delimited_file_as_dictionary(enrichment_output_file_path)
+
+    # here we will naively try to cast every column that matches `p_*` to float, and every
+    # column that matches `N_*` to int.
+    column_names = list(enrichment_stats.values())[0].keys()
+    column_names_to_cast = [(c, float) for c in ['unadjusted_p_value', 'adjusted_q_value', 'enrichment_score']] + \
+                           [(c, float) for c in column_names if c.startswith('p_')] + \
+                           [(c, int) for c in column_names if c.startswith('N_')]
+    for entry in enrichment_stats:
+        for column_name, to_cast in column_names_to_cast:
+            try:
+                enrichment_stats[entry][column_name] = to_cast(enrichment_stats[entry][column_name])
+            except:
+                raise ConfigError(f"Something sad happened :( Anvi'o expects the functional enrichment output to contain "
+                                  f"values for the column name `{column_name}` that can be represented as `{to_cast}`. Yet, the "
+                                  f"entry `{entry}` in your output file contained a value of `{enrichment_stats[entry][column_name]}`. "
+                                  f"We have no idea how this happened, but it is not good :/ If you would like to mention this "
+                                  f"to someone, please attach to your inquiry the following file: '{enrichment_output_file_path}'.")
+
+    return enrichment_stats
+
+
 def get_required_packages_for_enrichment_test():
     ''' Return a dict with the packages as keys and installation instrucstions as values'''
     packages = ["tidyverse", "stringi", "magrittr", "qvalue", "optparse"]
@@ -1051,6 +1167,52 @@ def get_required_packages_for_enrichment_test():
                                  "conda install -c conda-forge r-optparse"]
 
     return dict(zip(packages,installation_instructions))
+
+
+def check_R_packages_are_installed(required_package_dict):
+    """Checks if R and the provided R packages are installed on the user's system.
+    If not, raises an error with installation instructions for any missing packages.
+
+    Credits to Ryan Moore (https://github.com/mooreryan) for this solution!
+    (https://github.com/merenlab/anvio/commit/91f9cf1531febdbf96feb74c3a68747b91e868de#r35353982)
+
+    Parameters
+    ==========
+    required_package_dict, dictionary
+        keys should be R package names, values should be the corresponding installation instruction for the package
+        See get_required_packages_for_enrichment_test() for an example
+    """
+
+    is_program_exists('Rscript')
+
+    missing_packages = []
+    log_file = filesnpaths.get_temp_file_path()
+    for lib in required_package_dict:
+        ret_val = run_command(["Rscript", "-e", "library('%s')" % lib], log_file)
+        if ret_val != 0:
+            missing_packages.append(lib)
+
+    if missing_packages:
+        raise ConfigError("The following R packages are required in order to run this, but seem to be missing or broken: '%(missing)s'. "
+                          "If you have installed anvi'o through conda, BEFORE ANYTHING ELSE we would suggest you to run the command "
+                          "Rscript -e \"update.packages(repos='https://cran.rstudio.com')\" in your terminal. This will try to update "
+                          "all R libraries on your conda environment and will likely solve this problem. If it doesn't work, then you "
+                          "will need to try a bit harder, so here are some pointers: if you are using conda, in an ideal world you"
+                          "should be able to install these packages by running the following commands: %(conda)s. But if this option "
+                          "doesn't seem to be working for you, then you can also try to install the problem libraries directly through R, "
+                          "for instance by typing in your terminal, Rscript -e 'install.packages(\"%(example)s\", "
+                          "repos=\"https://cran.rstudio.com\")' and see if it will address the installation issue. UNFORTUNATELY, in "
+                          "some cases you may continue to see this error despite the fact that you have these packages installed :/ It "
+                          "would most likely mean that some other issues interfere with their proper usage during run-time. If you have "
+                          "these packages installed but you continue seeing this error, please run in your terminal Rscript -e "
+                          "\"library(%(example)s)\" to see what is wrong with %(example)s on your system. Running this on your "
+                          "terminal will test whether the package is properly loading or not and the resulting error messages will likely "
+                          "be much more helpful solving the issue. Apologies for the frustration. R frustrates everyone." % \
+                                                                  {'missing': ', '.join(missing_packages),
+                                                                   'conda': ', '.join(['"%s"' % required_package_dict[i] for i in missing_packages]),
+                                                                   'example': missing_packages[0]})
+    else:
+        os.remove(log_file)
 
 
 def get_values_of_gene_level_coverage_stats_as_dict(gene_level_coverage_stats_dict, key, genes_of_interest=None, samples_of_interest=None, as_pandas=False):
@@ -1953,9 +2115,10 @@ def get_list_of_codons_for_gene_call(gene_call, contig_sequences_dict, **kwargs)
     Parameters
     ==========
     contig_sequences_dict : dict
-        An object that looks like that ContigsSuperClass.contig_sequences (initialized with
-        ContigsSuperClass.init_contig_sequences)
+        An object that looks like that ContigsSuperclass.contig_sequences (initialized with
+        ContigsSuperclass.init_contig_sequences)
     """
+
     codon_order_to_nt_positions = get_codon_order_to_nt_positions_dict(gene_call, **kwargs)
 
     if gene_call['contig'] not in contig_sequences_dict:
@@ -2086,7 +2249,7 @@ def get_most_likely_translation_frame(sequence, model=None, null_prob=None, stop
         model = np.load(default_model_path)
 
     order = len(model.shape)
-    null_prob = stop_prob if stop_prob is not None else np.median(model)
+    null_prob = null_prob if null_prob is not None else np.median(model)
     stop_prob = stop_prob if stop_prob is not None else model.min()/1e6
 
     aas = [constants.AA_to_single_letter_code[aa] for aa in constants.amino_acids if aa != 'STP']
@@ -2913,6 +3076,106 @@ def is_ascii_only(text):
     return all(ord(c) < 128 for c in text)
 
 
+def get_samples_txt_file_as_dict(file_path, run=run, progress=progress):
+    "Samples txt file is a commonly-used anvi'o artifact to describe FASTQ file paths for input samples"
+
+    filesnpaths.is_file_tab_delimited(file_path)
+
+    expected_columns = ['sample', 'r1', 'r2']
+    possible_columns = expected_columns + ['group']
+
+    columns_found = get_columns_of_TAB_delim_file(file_path, include_first_column=True)
+    extra_columns = set(columns_found).difference(set(possible_columns))
+
+    if not set(expected_columns).issubset(set(columns_found)):
+        raise ConfigError(f"A samples txt file is supposed to have at least the columns {', '.join(expected_columns)}.")
+
+    if len(extra_columns):
+        run.warning(f"Your samples txt file contains {pluralize('extra column', len(extra_columns))}: "
+                    f"{', '.join(extra_columns)}. It is not a deal breaker, so anvi'o will continue with "
+                    f"business, but we wanted you to be aware of the fact that your input file does not "
+                    f"fully match anvi'o expectations from this file type.")
+
+    samples_txt = get_TAB_delimited_file_as_dictionary(file_path)
+
+    samples_with_missing_files = []
+    samples_with_identical_r1_r2_files = []
+    for sample_name in samples_txt:
+        check_sample_id(sample_name)
+
+        if not os.path.exists(samples_txt[sample_name]['r1']) or not os.path.exists(samples_txt[sample_name]['r2']):
+            samples_with_missing_files.append(sample_name)
+
+        if samples_txt[sample_name]['r1'] == samples_txt[sample_name]['r2']:
+            samples_with_identical_r1_r2_files.append(sample_name)
+
+    if len(samples_with_missing_files):
+        raise ConfigError(f"Bad news. Your samples txt contains {pluralize('sample', len(samples_with_missing_files))} "
+                          f"({', '.join(samples_with_missing_files)}) with missing files (by which we mean that the "
+                          f"r1/r2 paths are there, but the files they point to are not).")
+
+    if len(samples_with_identical_r1_r2_files):
+        raise ConfigError(f"Interesting. Your samples txt contains {pluralize('sample', len(samples_with_missing_files))} "
+                          f"({', '.join(samples_with_identical_r1_r2_files)}) where r1 and r2 file paths are identical. Not OK.")
+
+
+    return samples_txt
+
+
+def get_groups_txt_file_as_dict(file_path, run=run, progress=progress):
+    """Groups-txt is an anvi'o artifact associating items with groups. This function extracts this file into a set of dictionaries.
+
+    Note that it only extracts the first column of the file (which will contain the 'item' or 'sample' information and can have any
+    header - let's call these the items) and the 'group' column of the file. Then it will return the following:
+
+    Returns
+    =======
+    item_to_group_dict : dict
+        Dictionary in which keys are items and values are groups
+    group_to_item_dict : dict
+        Dictionary in which keys are groups and values are lists of items in that group
+    """
+
+    filesnpaths.is_file_tab_delimited(file_path)
+
+    columns_found = get_columns_of_TAB_delim_file(file_path, include_first_column=True)
+
+    if 'group' not in columns_found:
+        raise ConfigError("A groups-txt file should have a single column that is called `group`.")
+
+    if len(columns_found) < 2:
+        raise ConfigError("A groups-txt file should have at least two columns - one for item names, and one for groups names.")
+
+    item_column = columns_found[0]
+    if item_column == 'group':
+        raise ConfigError("The first column in your groups-txt file appears to be called 'group'. Sadly, anvi'o rather rigidly "
+                          "expects the first column to have item names, not group names, so you will have to re-format it. Sorry "
+                          "for any inconvenience.")
+
+    groups_txt = get_TAB_delimited_file_as_dictionary(file_path)
+
+    group_to_item_dict = {}
+    item_to_group_dict = {}
+    for item in groups_txt:
+        group_name = groups_txt[item]['group']
+
+        if item in item_to_group_dict:
+            raise ConfigError(f"Uh oh. The item {item} occurs more than once in your groups-txt file. This could explode things "
+                              f"downstream, so we will stop you right there. Please remove all duplicate items from this file. :)")
+        item_to_group_dict[item] = group_name
+
+        if not group_name in group_to_item_dict:
+            group_to_item_dict[group_name] = []
+        group_to_item_dict[group_name].append(item)
+
+    if len(group_to_item_dict.keys()) < 2:
+        raise ConfigError("We notice that there is only one group in your groups-txt file. In the current applications that require "
+                          "a groups-txt, we expect to have at least two groups, so we think this is an error. If the context you are "
+                          "working in should allow for only one group in this file, please feel free to let us know.")
+
+    return item_to_group_dict, group_to_item_dict
+
+
 def get_TAB_delimited_file_as_dictionary(file_path, expected_fields=None, dict_to_append=None, column_names=None,\
                                         column_mapping=None, indexing_field=0, separator='\t', no_header=False,\
                                         ascii_only=False, only_expected_fields=False, assign_none_for_missing=False,\
@@ -3377,19 +3640,17 @@ def get_genes_database_path_for_bin(profile_db_path, collection_name, bin_name):
     return os.path.join(os.path.dirname(profile_db_path), 'GENES', '%s-%s.db' % (collection_name, bin_name))
 
 
+def get_db_type_and_variant(db_path, dont_raise=False):
+    database = dbi(db_path, dont_raise=dont_raise)
+    return (database.db_type, database.variant)
+
+
 def get_db_type(db_path):
-    filesnpaths.is_file_exists(db_path)
-    database = db.DB(db_path, None, ignore_version=True)
+    return get_db_type_and_variant(db_path)[0]
 
-    tables = database.get_table_names()
-    if 'self' not in tables:
-        database.disconnect()
-        raise ConfigError("'%s' does not seem to be a anvi'o database..." % db_path)
 
-    db_type = database.get_meta_value('db_type')
-    database.disconnect()
-
-    return db_type
+def get_db_variant(db_path):
+    return get_db_type_and_variant(db_path)[1]
 
 
 def get_required_version_for_db(db_path):
@@ -3502,67 +3763,107 @@ def get_variability_table_engine_type(table_path, dont_raise=False):
                           "anvi-gen-variability-profile." % table_path)
 
 
-def is_contigs_db(db_path):
-    filesnpaths.is_file_exists(db_path)
-    if get_db_type(db_path) != 'contigs':
-        raise ConfigError("'%s' is not an anvi'o contigs database." % db_path)
+def is_contigs_db(db_path, dont_raise=False):
+    dbi(db_path, expecting='contigs', dont_raise=dont_raise)
     return True
 
 
-def is_tRNAseq_db(db_path):
-    filesnpaths.is_file_exists(db_path)
-    if get_db_type(db_path) != 'tRNAseq':
-        raise ConfigError("'%s' is not an anvi'o tRNAseq database." % db_path)
+def is_trnaseq_db(db_path):
+    dbi(db_path, expecting='trnaseq')
     return True
 
 
 def is_pan_or_profile_db(db_path, genes_db_is_also_accepted=False):
-    ok_db_types = ['pan', 'profile']
-
-    if genes_db_is_also_accepted:
-        ok_db_types += ['genes']
-
-    db_type = get_db_type(db_path)
-
-    if db_type not in ok_db_types:
-        if genes_db_is_also_accepted:
-            raise ConfigError("'%s' is not a pan, profile, or a genes database :/ Anvi'o wants what it wants and this "
-                              "'%s' database is not it." % (db_path, db_type))
-        else:
-            raise ConfigError("'%s' is neither a pan nor a profile database :/ Someone is in trouble (*cough* 'someone' "
-                               "being whoever sent this %s database as a parameter to that command *cough*)." % (db_path, db_type))
-
+    ok_db_types = ['pan', 'profile'] + (['genes'] if genes_db_is_also_accepted else [])
+    dbi(db_path, expecting=ok_db_types)
     return True
 
 
 def is_profile_db(db_path):
-    if get_db_type(db_path) != 'profile':
-        raise ConfigError("'%s' is not an anvi'o profile database." % db_path)
+    dbi(db_path, expecting='profile')
     return True
 
 
 def is_structure_db(db_path):
-    if get_db_type(db_path) != 'structure':
-        raise ConfigError("'%s' is not an anvi'o structure database." % db_path)
-    return True
-
-
-def is_modules_db(db_path):
-    filesnpaths.is_file_exists(db_path)
-    if get_db_type(db_path) != 'modules':
-        raise ConfigError("'%s' is not an anvi'o modules database." % db_path)
+    dbi(db_path, expecting='structure')
     return True
 
 
 def is_blank_profile(db_path):
-    if get_db_type(db_path) != 'profile':
+    database = dbi(db_path, dont_raise=True)
+
+    if database.db_type != 'profile':
         return False
 
-    database = db.DB(db_path, None, ignore_version=True)
-    blank = int(database.get_meta_value('blank'))
-    database.disconnect()
+    return database.blank
 
-    return True if blank == 1 else False
+
+def is_pan_db(db_path):
+    dbi(db_path, expecting='pan')
+    return True
+
+
+def is_genome_storage(db_path):
+    dbi(db_path, expecting='genomestorage')
+    return True
+
+
+def is_genes_db(db_path):
+    dbi(db_path, expecting='genes')
+    return True
+
+
+def is_gene_caller_id(gene_caller_id, raise_if_fail=True):
+    """Test whether a given `gene_caller_id` looks like a legitimate anvi'o gene caller id"""
+    try:
+        assert(int(gene_caller_id) >= 0)
+    except:
+        if raise_if_fail:
+            raise ConfigError(f"Anvi'o gene caller ids are represented by integers between 0 and infinity. "
+                              f"and what you provided ('{gene_caller_id}') doesn't look like one :/")
+        else:
+            return False
+
+    return True
+
+
+def is_kegg_modules_db(db_path):
+    dbi(db_path, expecting='modules')
+    return True
+
+
+def is_profile_db_merged(profile_db_path):
+    return dbi(profile_db_path, expecting='profile').merged
+
+
+def is_profile_db_and_contigs_db_compatible(profile_db_path, contigs_db_path):
+    pdb = dbi(profile_db_path)
+    cdb = dbi(contigs_db_path)
+
+    if cdb.hash != pdb.hash:
+        raise ConfigError('The contigs database and the profile database does not '
+                          'seem to be compatible. More specifically, this contigs '
+                          'database is not the one that was used when %s generated '
+                          'this profile database (%s != %s).'\
+                               % ('anvi-merge' if pdb.merged else 'anvi-profile', cdb.hash, pdb.hash))
+    return True
+
+
+def is_structure_db_and_contigs_db_compatible(structure_db_path, contigs_db_path):
+    sdb = dbi(structure_db_path)
+    cdb = dbi(contigs_db_path)
+
+    if cdb.hash != sdb.hash:
+        raise ConfigError('The contigs and structure databases do not seem compatible. '
+                          'More specifically, the contigs database is not the one that '
+                          'was used when the structure database was created (%s != %s).'\
+                               % (cdb.hash, sdb.hash))
+
+    return True
+
+
+# # FIXME
+# def is_external_genomes_compatible_with_pan_database(pan_db_path, external_genomes_path):
 
 
 def get_enriched_groups(props, reps):
@@ -3577,83 +3878,6 @@ def get_enriched_groups(props, reps):
     overall_portion = np.sum(np.multiply(props, reps)) / np.sum(reps)
 
     return props > overall_portion
-
-
-def is_pan_db(db_path):
-    if get_db_type(db_path) != 'pan':
-        raise ConfigError("'%s' is not an anvi'o pan database." % db_path)
-    return True
-
-
-def is_genes_db(db_path):
-    if get_db_type(db_path) != 'genes':
-        raise ConfigError("'%s' is not an anvi'o genes database." % db_path)
-    return True
-
-def is_kegg_modules_db(db_path):
-    if get_db_type(db_path) != 'modules':
-        raise ConfigError("'%s' is not an anvi'o KEGG modules database." % db_path)
-    return True
-
-
-def is_profile_db_merged(profile_db_path):
-    is_profile_db(profile_db_path)
-
-    profile_db = db.DB(profile_db_path, get_required_version_for_db(profile_db_path))
-    merged = int(profile_db.get_meta_value('merged'))
-    profile_db.disconnect()
-
-    return merged
-
-
-def is_profile_db_and_contigs_db_compatible(profile_db_path, contigs_db_path):
-    is_profile_db(profile_db_path)
-    is_contigs_db(contigs_db_path)
-
-    profile_db = db.DB(profile_db_path, get_required_version_for_db(profile_db_path))
-    contigs_db = db.DB(contigs_db_path, get_required_version_for_db(contigs_db_path))
-
-    p_hash = profile_db.get_meta_value('contigs_db_hash')
-    a_hash = contigs_db.get_meta_value('contigs_db_hash')
-    merged = int(profile_db.get_meta_value('merged'))
-
-    profile_db.disconnect()
-    contigs_db.disconnect()
-
-    if a_hash != p_hash:
-        raise ConfigError('The contigs database and the profile database does not '
-                          'seem to be compatible. More specifically, this contigs '
-                          'database is not the one that was used when %s generated '
-                          'this profile database (%s != %s).'\
-                               % ('anvi-merge' if merged else 'anvi-profile', a_hash, p_hash))
-
-    return True
-
-
-def is_structure_db_and_contigs_db_compatible(structure_db_path, contigs_db_path):
-    is_structure_db(structure_db_path)
-    is_contigs_db(contigs_db_path)
-
-    structure_db = db.DB(structure_db_path, get_required_version_for_db(structure_db_path))
-    contigs_db = db.DB(contigs_db_path, get_required_version_for_db(contigs_db_path))
-
-    p_hash = structure_db.get_meta_value('contigs_db_hash')
-    a_hash = contigs_db.get_meta_value('contigs_db_hash')
-
-    structure_db.disconnect()
-    contigs_db.disconnect()
-
-    if a_hash != p_hash:
-        raise ConfigError('The contigs and structure databases do not seem compatible. '
-                          'More specifically, the contigs database is not the one that '
-                          'was used when the structure database was created (%s != %s).'\
-                               % (a_hash, p_hash))
-
-    return True
-
-
-# # FIXME
-# def is_external_genomes_compatible_with_pan_database(pan_db_path, external_genomes_path):
 
 
 def get_yaml_as_dict(file_path):
@@ -3692,6 +3916,7 @@ def download_file(url, output_file_path, check_certificate=True, progress=progre
     progress.update('...')
 
     downloaded_size = 0
+    counter = 0
     while True:
         buffer = response.read(10000)
 
@@ -3699,12 +3924,15 @@ def download_file(url, output_file_path, check_certificate=True, progress=progre
             downloaded_size += len(buffer)
             f.write(buffer)
 
-            if file_size:
-                progress.update('%.1f%%' % (downloaded_size * 100.0 / file_size))
-            else:
-                progress.update('%s' % human_readable_file_size(downloaded_size))
+            if counter % 500 == 0:
+                if file_size:
+                    progress.update('%.1f%%' % (downloaded_size * 100.0 / file_size))
+                else:
+                    progress.update('%s' % human_readable_file_size(downloaded_size))
         else:
             break
+
+        counter += 1
 
     f.close()
 
@@ -3800,12 +4028,17 @@ def download_protein_structure(protein_code, output_path=None, chain=None, raise
 
     pdb_list = PDB.PDBList()
 
+    # NOTE This path is determined by Biopython's fn `pdb_list.retive_pdb_file`. If the logic in
+    #      that function that determines the path name is changed, `download_protein_structure` will
+    #      break because `temp_output_path` will be wrong.
+    temp_output_path = os.path.join(output_dir, f"pdb{protein_code.lower()}.ent")
+
     try:
         with SuppressAllOutput():
             # We suppress output that looks like this:
             # >>> WARNING: The default download format has changed from PDB to PDBx/mmCif
             # >>> Downloading PDB structure '5w6y'...
-            temp_output_path = pdb_list.retrieve_pdb_file(protein_code, file_format='pdb', pdir=output_dir, overwrite=True)
+            pdb_list.retrieve_pdb_file(protein_code, file_format='pdb', pdir=output_dir, overwrite=True)
     except:
         pass
 
@@ -3924,10 +4157,11 @@ def check_h5py_module():
         import h5py
         h5py.__version__
     except:
-        raise ConfigError("Please install the Python module `h5py` manually for this migration task to continue. "
-                          "The reason why the standard anvi'o installation did not install module is complicated, "
-                          "and really unimportant. If you run `pip install h5py` in your Python virtual environment "
-                          "for anvi'o, and try running the migration program again things should be alright.")
+        raise ConfigError("There is an issue but it is easy to resolve and everything is fine! To continue, please "
+                          "first install the Python module `h5py` by running `pip install h5py==2.8.0` in your "
+                          "anvi'o environment. The reason why the standard anvi'o package does not include "
+                          "this module is both complicated and really unimportant. Re-running the migration "
+                          "after `h5py` is installed will make things go smootly.")
 
 
 def RepresentsInt(s):
@@ -4077,3 +4311,4 @@ class Mailer:
         self.progress.end()
 
         self.run.info('E-mail', 'Successfully sent to "%s"' % to)
+

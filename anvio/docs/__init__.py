@@ -17,7 +17,13 @@ ANVIO_ARTIFACTS ={
         "provided_by_user": False
     },
     "trnaseq-db": {
-        "name": "CONTIGS",
+        "name": "TRNASEQ",
+        "type": "DB",
+        "provided_by_anvio": True,
+        "provided_by_user": False
+    },
+    "modules-db": {
+        "name": "MODULES",
         "type": "DB",
         "provided_by_anvio": True,
         "provided_by_user": False
@@ -32,6 +38,12 @@ ANVIO_ARTIFACTS ={
         "name": "CONTIGS",
         "type": "FASTA",
         "provided_by_anvio": True,
+        "provided_by_user": True
+    },
+    "trnaseq-fasta": {
+        "name": "TRNASEQ",
+        "type": "FASTA",
+        "provided_by_anvio": False,
         "provided_by_user": True
     },
     "configuration-ini": {
@@ -70,8 +82,20 @@ ANVIO_ARTIFACTS ={
         "provided_by_anvio": False,
         "provided_by_user":True
     },
-    "protein-structure": {
+    "protein-structure-txt": {
         "name": "PDB FILE",
+        "type": "TXT",
+        "provided_by_anvio": False,
+        "provided_by_user":True
+    },
+    "samples-txt": {
+        "name": "SAMPLES TXT",
+        "type": "TXT",
+        "provided_by_anvio": False,
+        "provided_by_user":True
+    },
+    "fasta-txt": {
+        "name": "FASTA TXT",
         "type": "TXT",
         "provided_by_anvio": False,
         "provided_by_user":True
@@ -100,7 +124,7 @@ ANVIO_ARTIFACTS ={
         "provided_by_anvio": True,
         "provided_by_user": False
     },
-    "kegg-db": {
+    "kegg-data": {
         "name": "KEGG DB",
         "type": "DB",
         "provided_by_anvio": True,
@@ -304,9 +328,9 @@ ANVIO_ARTIFACTS ={
         "provided_by_anvio": True,
         "provided_by_user": True
     },
-    "binding-frequencies": {
-        "name": "AMINO ACID BINDING FREQUENCIES",
-        "type": "CONCEPT",
+    "binding-frequencies-txt": {
+        "name": "AMINO ACID BINDING FREQUENCIES TEXT",
+        "type": "TXT",
         "provided_by_anvio": True,
         "provided_by_user": False
     },
@@ -329,7 +353,7 @@ ANVIO_ARTIFACTS ={
         "provided_by_user": True
     },
     "functional-enrichment-txt": {
-        "name": "ENRICHED FUNCTIONS",
+        "name": "ENRICHMENT SCORES",
         "type": "TXT",
         "provided_by_anvio": True,
         "provided_by_user": False
@@ -512,7 +536,7 @@ ANVIO_ARTIFACTS ={
         "name": "AUGUSTUS GENE CALLS",
         "type": "TXT",
         "provided_by_anvio": False,
-        "provided_by_user": True 
+        "provided_by_user": True
     },
     "genes-stats": {
         "name": "GENE STATS",
@@ -544,6 +568,12 @@ ANVIO_ARTIFACTS ={
         "provided_by_anvio": False,
         "provided_by_user": True
     },
+    "groups-txt": {
+        "name": "GROUPS",
+        "type": "TXT",
+        "provided_by_anvio": False,
+        "provided_by_user": True
+    },
     "splits-taxonomy-txt": {
         "name": "SPLITS TAXONOMY",
         "type": "TXT",
@@ -555,6 +585,53 @@ ANVIO_ARTIFACTS ={
         "type": "TXT",
         "provided_by_anvio": True,
         "provided_by_user": False
+    },
+    "pn-ps-data": {
+        "name": "PN/PS OUTPUT",
+        "type": "CONCEPT",
+        "provided_by_anvio": True,
+        "provided_by_user": False
+    },
+    "clustering-configuration": {
+        "name": "CLUSTERING CONFIG",
+        "type": "TXT",
+        "provided_by_anvio": False,
+        "provided_by_user": True
+    },
+    "workflow-config": {
+        "name": "WORKFLOW CONFIG",
+        "type": "JSON",
+        "provided_by_anvio": False,
+        "provided_by_user": True
+    },
+    "contigs-workflow": {
+        "name": "CONTIGS WORKFLOW",
+        "type": "WORKFLOW",
+        "provided_by_anvio": True,
+        "provided_by_user": False
+    },
+    "metagenomics-workflow": {
+        "name": "METAGENOMICS WORKFLOW",
+        "type": "WORKFLOW",
+        "provided_by_anvio": True,
+        "provided_by_user": False
+    },
+    "pangenomics-workflow": {
+        "name": "PANGENOMICS WORKFLOW",
+        "type": "WORKFLOW",
+        "provided_by_anvio": True,
+        "provided_by_user": False
+    },
+    "phylogenomics-workflow": {
+        "name": "PHYLOGENOMICS WORKFLOW",
+        "type": "WORKFLOW",
+        "provided_by_anvio": True,
+        "provided_by_user": False
+    },
+    "trnaseq-workflow": {
+        "name": "TRNASEQ WORKFLOW",
+        "type": "WORKFLOW",
+        "provided_by_anvio": True,
+        "provided_by_user": False
     }
-    
 }

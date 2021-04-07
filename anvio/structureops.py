@@ -290,6 +290,23 @@ class StructureDatabase(object):
         )
 
 
+    def get_template_info_for_gene(self, corresponding_gene_call):
+        """Get template info for gene as a dataframe"""
+
+        return self.db.get_table_as_dataframe(
+            table_name=t.templates_table_name,
+            where_clause="corresponding_gene_call = %d" % corresponding_gene_call,
+        )
+
+
+    def get_template_info_for_all(self):
+        """Get the full template info as a dataframe"""
+
+        return self.db.get_table_as_dataframe(
+            table_name=t.templates_table_name,
+        )
+
+
     def disconnect(self):
         self.db.disconnect()
 
@@ -780,10 +797,10 @@ class StructureSuperclass(object):
 
         # Export sequence
         target_fasta_path = filesnpaths.get_temp_file_path()
-        self.contigs_super.gen_FASTA_file_of_sequences_for_gene_caller_ids([corresponding_gene_call],
-                                                                           output_file_path=target_fasta_path,
-                                                                           report_aa_sequences=True,
-                                                                           simple_headers=True)
+        self.contigs_super.get_sequences_for_gene_callers_ids([corresponding_gene_call],
+                                                              output_file_path=target_fasta_path,
+                                                              report_aa_sequences=True,
+                                                              simple_headers=True)
 
         try:
             filesnpaths.is_file_fasta_formatted(target_fasta_path)
@@ -1413,7 +1430,7 @@ class PDBDatabase(object):
 
 
     def store_buffer(self, structures):
-        pdb_db = self.load_db()
+        pdb_db = self.load_db(write=True)
 
         # Remove any already existing entries
         new_clusters = set([])
@@ -1494,8 +1511,16 @@ class PDBDatabase(object):
         return path.rstrip('.gz')
 
 
-    def load_db(self):
-        return db.DB(self.db_path, '0.1', new_database=False)
+    def load_db(self, write=False):
+        """Load the PDB database
+
+        Parameters
+        ==========
+        write : bool, False
+            Should the database be opened with write permissions enabled?
+        """
+
+        return db.DB(self.db_path, '0.1', new_database=False, read_only=(not write))
 
 
     def check_or_create_db(self):

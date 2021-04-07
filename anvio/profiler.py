@@ -62,7 +62,6 @@ class BAMProfiler(dbops.ContigsSuperclass):
         self.max_contig_length = A('max_contig_length') or sys.maxsize
         self.min_mean_coverage = A('min_mean_coverage')
         self.min_coverage_for_variability = A('min_coverage_for_variability')
-        self.min_indel_fraction = A('min_indel_fraction')
         self.contigs_shall_be_clustered = A('cluster_contigs')
         self.skip_hierarchical_clustering = A('skip_hierarchical_clustering')
         self.sample_id = A('sample_name')
@@ -192,7 +191,6 @@ class BAMProfiler(dbops.ContigsSuperclass):
                        'INDELs_profiled': not self.skip_INDEL_profiling,
                        'min_percent_identity': self.min_percent_identity or 0,
                        'min_coverage_for_variability': self.min_coverage_for_variability,
-                       'min_indel_fraction': self.min_indel_fraction,
                        'report_variability_full': self.report_variability_full,
                        'contigs_db_hash': self.a_meta['contigs_db_hash'],
                        'description': self.description if self.description else '_No description is provided_'}
@@ -248,7 +246,6 @@ class BAMProfiler(dbops.ContigsSuperclass):
         self.run.info('min_mean_coverage', self.min_mean_coverage)
         self.run.info('clustering_performed', self.contigs_shall_be_clustered)
         self.run.info('min_coverage_for_variability', self.min_coverage_for_variability)
-        self.run.info('min_indel_fraction', self.min_indel_fraction)
         self.run.info('skip_SNV_profiling', self.skip_SNV_profiling)
         self.run.info('skip_INDEL_profiling', self.skip_INDEL_profiling)
         self.run.info('profile_SCVs', self.profile_SCVs)
@@ -694,7 +691,6 @@ class BAMProfiler(dbops.ContigsSuperclass):
                                                       skip_INDEL_profiling=self.skip_INDEL_profiling,
                                                       skip_SNV_profiling=self.skip_SNV_profiling,
                                                       min_coverage_for_variability=self.min_coverage_for_variability,
-                                                      min_indel_fraction=self.min_indel_fraction,
                                                       report_variability_full=self.report_variability_full,
                                                       min_percent_identity=self.min_percent_identity)
 
@@ -802,17 +798,17 @@ class BAMProfiler(dbops.ContigsSuperclass):
             dbops.ProfileDatabase(self.profile_db_path).db._exec("UPDATE atomic_data_contigs SET abundance = abundance / " + str(overall_mean_coverage) + " * 1.0;")
 
         if not self.skip_SNV_profiling:
-            self.layer_additional_data['num_SNVs_reported'] = TableForVariability(self.profile_db_path, progress=null_progress).num_entries
+            self.layer_additional_data['num_SNVs_reported'] = self.variable_nts_table.num_entries
             self.layer_additional_keys.append('num_SNVs_reported')
             self.run.info("Num SNVs reported", self.layer_additional_data['num_SNVs_reported'], nl_before=1)
 
         if not self.skip_INDEL_profiling:
-            self.layer_additional_data['num_INDELs_reported'] = TableForIndels(self.profile_db_path, progress=null_progress).num_entries
+            self.layer_additional_data['num_INDELs_reported'] = self.indels_table.num_entries
             self.layer_additional_keys.append('num_INDELs_reported')
             self.run.info("Num INDELs reported", self.layer_additional_data['num_INDELs_reported'])
 
         if self.profile_SCVs:
-            self.layer_additional_data['num_SCVs_reported'] = TableForCodonFrequencies(self.profile_db_path, progress=null_progress).num_entries
+            self.layer_additional_data['num_SCVs_reported'] = self.variable_codons_table.num_entries
             self.layer_additional_keys.append('num_SCVs_reported')
             self.run.info("Num SCVs reported", self.layer_additional_data['num_SCVs_reported'])
 
@@ -942,17 +938,17 @@ class BAMProfiler(dbops.ContigsSuperclass):
             dbops.ProfileDatabase(self.profile_db_path).db._exec("UPDATE atomic_data_contigs SET abundance = abundance / " + str(overall_mean_coverage) + " * 1.0;")
 
         if not self.skip_SNV_profiling:
-            self.layer_additional_data['num_SNVs_reported'] = TableForVariability(self.profile_db_path, progress=null_progress).num_entries
+            self.layer_additional_data['num_SNVs_reported'] = self.variable_nts_table.num_entries
             self.layer_additional_keys.append('num_SNVs_reported')
             self.run.info("Num SNVs reported", self.layer_additional_data['num_SNVs_reported'], nl_before=1)
 
         if not self.skip_INDEL_profiling:
-            self.layer_additional_data['num_INDELs_reported'] = TableForIndels(self.profile_db_path, progress=null_progress).num_entries
+            self.layer_additional_data['num_INDELs_reported'] = self.indels_table.num_entries
             self.layer_additional_keys.append('num_INDELs_reported')
             self.run.info("Num INDELs reported", self.layer_additional_data['num_INDELs_reported'])
 
         if self.profile_SCVs:
-            self.layer_additional_data['num_SCVs_reported'] = TableForCodonFrequencies(self.profile_db_path, progress=null_progress).num_entries
+            self.layer_additional_data['num_SCVs_reported'] = self.variable_codons_table.num_entries
             self.layer_additional_keys.append('num_SCVs_reported')
             self.run.info("Num SCVs reported", self.layer_additional_data['num_SCVs_reported'])
 
@@ -1036,7 +1032,7 @@ class BAMProfiler(dbops.ContigsSuperclass):
                              "rest of the parameters you may have declred. Most of them will not matter.")
 
             if not self.output_directory:
-                raise ConfigError("If you want to generate a blank profile, you need to declare an output diretory path.")
+                raise ConfigError("If you want to generate a blank profile, you need to declare an output directory path.")
             if not self.sample_id:
                 raise ConfigError("Mock profiles require a sample name to be declared. Because :/")
             return
@@ -1056,8 +1052,6 @@ class BAMProfiler(dbops.ContigsSuperclass):
             raise ConfigError("No such file: '%s'" % self.serialized_profile_path)
         if not self.min_coverage_for_variability >= 0:
             raise ConfigError("Minimum coverage for variability must be 0 or larger.")
-        if not self.min_indel_fraction >= 0:
-            raise ConfigError("Minimum indel fraction must be greater than or equal to 0.")
         if not self.min_mean_coverage >= 0:
             raise ConfigError("Minimum mean coverage must be 0 or larger.")
         if not self.min_contig_length >= 0:

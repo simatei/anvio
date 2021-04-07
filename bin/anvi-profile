@@ -5,8 +5,10 @@ import sys
 import anvio.profiler as profiler
 
 import anvio
-from anvio.errors import ConfigError, FilesNPathsError
+
 from anvio.terminal import time_program
+from anvio.argparse import ArgumentParser
+from anvio.errors import ConfigError, FilesNPathsError
 
 
 __author__ = "Developers of anvi'o (see AUTHORS.txt)"
@@ -34,9 +36,7 @@ def main(args):
 
 
 if __name__ == '__main__':
-    import argparse
-
-    parser = argparse.ArgumentParser(description=__description__)
+    parser = ArgumentParser(__description__)
 
     groupI = parser.add_argument_group('INPUTS', 'There are two possible inputs for anvio profiler. You must\
                                                   to declare either of these two.')
@@ -83,7 +83,6 @@ if __name__ == '__main__':
     groupQ.add_argument(*anvio.A('max-contig-length'), **anvio.K('max-contig-length'))
     groupQ.add_argument(*anvio.A('min-mean-coverage'), **anvio.K('min-mean-coverage'))
     groupQ.add_argument(*anvio.A('min-coverage-for-variability'), **anvio.K('min-coverage-for-variability'))
-    groupQ.add_argument(*anvio.A('min-indel-fraction'), **anvio.K('min-indel-fraction'))
     groupC.add_argument(*anvio.A('list-contigs'), **anvio.K('list-contigs'))
     groupC.add_argument(*anvio.A('contigs-of-interest'), **anvio.K('contigs-of-interest'))
     groupZ.add_argument(*anvio.A('num-threads'), **anvio.K('num-threads'))
@@ -93,7 +92,7 @@ if __name__ == '__main__':
                         help="This is not useful to non-developers. It forces the multi-process "
                              "routine even when 1 thread is chosen.")
 
-    args = anvio.get_args(parser)
+    args = parser.get_args(parser)
 
     try:
         main(args)
