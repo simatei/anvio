@@ -17,6 +17,7 @@ import anvio.terminal as terminal
 import anvio.filesnpaths as filesnpaths
 
 from anvio.errors import ConfigError
+from anvio.authors import AnvioAuthors
 from anvio.docs import ANVIO_ARTIFACTS
 from anvio.summaryhtml import SummaryHTMLOutput
 
@@ -87,7 +88,12 @@ def get_param_set(output):
         desc = ''
         _params = J([p for p in get_until_blank(output) if not p.startswith('  -h, --help')])
     else:
+        output.pop(0)
         section = output.pop(0)
+
+        if section.startswith('━'):
+            return None, None, None
+
         if output[0].startswith('  -'):
             # no description, goes into params immediately (someone did a crappy job)
             desc = ''
@@ -120,32 +126,31 @@ def parse_help_output(output):
     if not output[0].startswith('usage:'):
         raise ConfigError("This output does not seem to have the proper usage statement.")
 
-    usage = J([l[7:] for l in get_until_blank(output)])
+    usage = J([l for l in get_until_blank(output)])
 
     if output.pop(0) != '':
         raise ConfigError("This output is missing the description start marker.")
 
-    description = J(get_until_blank(output))
-
     params = {}
     while 1:
-        if output.pop(0) != '':
-            raise ConfigError("The params section does not seem to be where this script expects to find it.")
-
         if not len(output):
             break
 
         section, desc, _params = get_param_set(output)
+
+        if section == None:
+            break
+
         if _params == '':
             pass
         else:
             params[section] = {'description': J(desc),
                                'params': _params}
 
-    return usage, description, params, output
+    return usage,  params, output
 
 
-class AnvioPrograms:
+class AnvioPrograms(AnvioAuthors):
     def __init__(self, args, r=terminal.Run(), p=terminal.Progress()):
         self.args = args
         self.run = r
@@ -153,6 +158,9 @@ class AnvioPrograms:
 
         A = lambda x: args.__dict__[x] if x in args.__dict__ else None
         self.program_names_to_focus = A("program_names_to_focus")
+
+        # initiate `self.authors`
+        AnvioAuthors.__init__(self, r=self.run, p=self.progress)
 
         try:
             self.main_program_filepaths = M('anvi-interactive')
@@ -226,27 +234,52 @@ class AnvioPrograms:
 
         self.progress.end()
 
-        # report missing provides/requires information
-        self.run.info_single("Of %d programs found, %d did not contain PROVIDES AND/OR REQUIRES "
-                             "statements :/ This may be normal for some programs, but here is the "
-                             "complete list of those that are missing __provides__ and __requires__ "
-                             "tags in their code in case you see something you can complete: '%s'." % \
-                                        (len(self.all_program_filepaths),
-                                         len(programs_without_provides_requires_info),
-                                         ', '.join(programs_without_provides_requires_info)),
-                             nl_after=1, nl_before=1)
+        # here we will go through each program, and see if there are any with no author information
+        programs_with_no_authors = [p for p in self.programs if not len(self.programs[p].meta_info['authors']['value'])]
+        if len(programs_with_no_authors) and anvio.DEBUG:
+            self.run.warning(f"The following programs have no `__authors__` tag: {', '.join(programs_with_no_authors)}.")
+
+        # here we will go through each program, and see if there are any with authors that
+        # are not described in the AUTHORS.yaml file:
+        programs_with_unknown_authors = set([])
+        unknown_authors = set([])
+        known_authors_in_programs = set([])
+        for program in self.programs:
+            for author in self.programs[program].meta_info['authors']['value']:
+                if author not in self.authors:
+                    programs_with_unknown_authors.add(program)
+                    unknown_authors.add(author)
+                else:
+                    known_authors_in_programs.add(author)
+
+        if len(programs_with_unknown_authors):
+            raise ConfigError(f"The following programs have authors who are not defined in the authors YAML file "
+                              f"({', '.join(unknown_authors)}) -- every author listed in anvi'o programs must have "
+                              f"an entry in the authors YAML file: {', '.join(programs_with_unknown_authors)}.")
 
         # report missing provides/requires information
-        self.run.info_single("Of %d programs found, %d did not have any USAGE INFORMATION. You can "
-                             "help by adding usage information for programs by creating markdown "
-                             "formatted files under the directory '%s'. Please see examples in anvi'o "
-                             "codebase: https://github.com/merenlab/anvio/tree/master/anvio/docs. "
-                             "Here is a complete list of programs that are missing usage statements: %s " % \
-                                        (len(self.all_program_filepaths),
-                                         len(programs_without_provides_requires_info),
-                                         anvio.DOCS_PATH,
-                                         ', '.join(programs_without_provides_requires_info)),
-                             nl_after=1, nl_before=1)
+        if anvio.DEBUG:
+            self.run.info_single("Of %d programs found, %d did not contain PROVIDES AND/OR REQUIRES "
+                                 "statements :/ This may be normal for some programs, but here is the "
+                                 "complete list of those that are missing __provides__ and __requires__ "
+                                 "tags in their code in case you see something you can complete: '%s'." % \
+                                            (len(self.all_program_filepaths),
+                                             len(programs_without_provides_requires_info),
+                                             ', '.join(programs_without_provides_requires_info)),
+                                 nl_after=1, nl_before=1)
+
+        # report missing provides/requires information
+        if anvio.DEBUG:
+            self.run.info_single("Of %d programs found, %d did not have any PROVIDES/REQUIRES statements. You can "
+                                 "help by adding usage information for programs by creating markdown "
+                                 "formatted files under the directory '%s'. Please see examples in anvi'o "
+                                 "codebase: https://github.com/merenlab/anvio/tree/master/anvio/docs. "
+                                 "Here is a complete list of programs that are missing usage statements: %s " % \
+                                            (len(self.all_program_filepaths),
+                                             len(programs_without_provides_requires_info),
+                                             anvio.DOCS_PATH,
+                                             ', '.join(programs_without_provides_requires_info)),
+                                 nl_after=1, nl_before=1)
 
 
 class Program:
@@ -273,6 +306,10 @@ class Program:
             },
             'resources': {
                 'object_name': '__resources__',
+                'null_object': []
+            },
+            'authors': {
+                'object_name': '__authors__',
                 'null_object': []
             },
             'description': {
@@ -345,6 +382,7 @@ class Artifact:
 
     def __init__(self, artifact_id, provided_by_anvio=True, optional=True, single=True):
         if artifact_id not in ANVIO_ARTIFACTS:
+            progress.reset()
             raise ConfigError("Ehem. Anvi'o does not know about artifact '%s'. There are two was this could happen: "
                               "one, you've made a typo (easy to fix), two, you've just updated __provides__ or __requires__ "
                               "statement in an anvi'o program with an artifact that does not exist and have not yet updated "
@@ -463,7 +501,7 @@ class AnvioDocs(AnvioPrograms, AnvioArtifacts):
         self.programs_output_dir = filesnpaths.gen_output_directory(os.path.join(self.output_directory_path, 'programs'))
 
         self.version_short_identifier = 'm' if anvio.anvio_version_for_help_docs == 'main' else anvio.anvio_version_for_help_docs
-        self.base_url = os.path.join("/software/anvio/help", anvio.anvio_version_for_help_docs)
+        self.base_url = os.path.join("/help", anvio.anvio_version_for_help_docs)
         self.anvio_markdown_variables_conversion_dict = {}
 
         AnvioPrograms.__init__(self, args, r=self.run, p=self.progress)
@@ -515,10 +553,15 @@ class AnvioDocs(AnvioPrograms, AnvioArtifacts):
 
         utils.shutil.copytree(self.images_source_directory, os.path.join(self.output_directory_path, 'images'))
 
+        os.makedirs(os.path.join(self.output_directory_path, 'images/authors'))
+
+        for author in self.authors:
+            utils.shutil.copy(self.authors[author]['avatar'], os.path.join(self.output_directory_path, 'images/authors', os.path.basename(self.authors[author]['avatar'])))
+
 
     def init_anvio_markdown_variables_conversion_dict(self):
         for program_name in self.all_program_names:
-            self.anvio_markdown_variables_conversion_dict[program_name] = """<span class="artifact-n">[%s](%s/programs/%s)</span>""" % (program_name, self.base_url, program_name)
+            self.anvio_markdown_variables_conversion_dict[program_name] = """<span class="artifact-p">[%s](%s/programs/%s)</span>""" % (program_name, self.base_url, program_name)
 
         for artifact_name in ANVIO_ARTIFACTS:
             self.anvio_markdown_variables_conversion_dict[artifact_name] = """<span class="artifact-n">[%s](%s/artifacts/%s)</span>""" % (artifact_name, self.base_url, artifact_name)
@@ -597,7 +640,12 @@ class AnvioDocs(AnvioPrograms, AnvioArtifacts):
     def generate_pages_for_artifacts(self):
         """Generates static pages for artifacts in the output directory"""
 
+        self.progress.new("Rendering artifact pages", progress_total_items=len(ANVIO_ARTIFACTS))
+        self.progress.update('...')
+
         for artifact in ANVIO_ARTIFACTS:
+            self.progress.update(f"'{artifact}' ...", increment=True)
+
             d = {'artifact': ANVIO_ARTIFACTS[artifact],
                  'meta': {'summary_type': 'artifact',
                           'version': '\n'.join(['|%s|%s|' % (t[0], t[1]) for t in anvio.get_version_tuples()]),
@@ -612,21 +660,70 @@ class AnvioDocs(AnvioPrograms, AnvioArtifacts):
             d['artifact']['icon'] = '../../images/icons/%s.png' % ANVIO_ARTIFACTS[artifact]['type']
 
             if anvio.DEBUG:
+                self.progress.reset()
                 run.warning(None, 'THE OUTPUT DICT')
                 import json
                 print(json.dumps(d, indent=2))
 
+            self.progress.update(f"'{artifact}' ... rendering ...", increment=False)
             artifact_output_dir = filesnpaths.gen_output_directory(os.path.join(self.artifacts_output_dir, artifact))
             output_file_path = os.path.join(artifact_output_dir, 'index.md')
             open(output_file_path, 'w').write(SummaryHTMLOutput(d, r=run, p=progress).render())
+
+        self.progress.end()
+
+
+    def get_HTML_formatted_authors_data(self, program):
+        """for a given program, returns HTML-formatted authors data"""
+
+        d = ""
+
+        for author in program.meta_info['authors']['value']:
+            d += '''<div class="anvio-person"><div class="anvio-person-info">'''
+            d += f'''<div class="anvio-person-photo"><img class="anvio-person-photo-img" src="../../images/authors/{os.path.basename(self.authors[author]['avatar'])}" /></div>'''
+            d += '''<div class="anvio-person-info-box">'''
+            d += f'''<a href="/people/{self.authors[author]['github']}" target="_blank"><span class="anvio-person-name">{self.authors[author]['name']}</span></a>'''
+            d += '''<div class="anvio-person-social-box">'''
+
+            if 'web' in self.authors[author]:
+                d += f'''<a href="{self.authors[author]['web']}" class="person-social" target="_blank"><i class="fa fa-fw fa-home"></i>Web</a>'''
+
+            d += f'''<a href="mailto:{self.authors[author]['email']}" class="person-social" target="_blank"><i class="fa fa-fw fa-envelope-square"></i>Email</a>'''
+
+            if 'twitter' in self.authors[author]:
+                d += f'''<a href="http://twitter.com/{self.authors[author]['twitter']}" class="person-social" target="_blank"><i class="fa fa-fw fa-twitter-square"></i>Twitter</a>'''
+
+            d += f'''<a href="http://github.com/{self.authors[author]['github']}" class="person-social" target="_blank"><i class="fa fa-fw fa-github"></i>Github</a>'''
+
+            d += '''</div></div></div></div>\n\n'''
+
+        return d
+
+
+    def get_HTML_formatted_authors_data_mini(self, program):
+        """for a given program, returns a tiny version of the HTML-formatted authors data"""
+
+        d = ""
+
+        for author in program.meta_info['authors']['value']:
+            d += '''<div class="anvio-person-mini"><div class="anvio-person-photo-mini">'''
+            d += f'''<a href="/people/{self.authors[author]['github']}" target="_blank"><img class="anvio-person-photo-img-mini" title="{self.authors[author]['name']}" src="images/authors/{os.path.basename(self.authors[author]['avatar'])}" /></a>'''
+            d += '''</div></div>\n'''
+
+        return d
 
 
     def generate_pages_for_programs(self):
         """Generates static pages for programs in the output directory"""
 
+        self.progress.new("Rendering program pages", progress_total_items=len(self.programs))
+        self.progress.update('...')
+
         program_provides_requires_dict = self.get_program_requires_provides_dict()
 
         for program_name in self.programs:
+            self.progress.update(f"'{program_name}' ...", increment=True)
+
             program = self.programs[program_name]
             d = {'program': {},
                  'meta': {'summary_type': 'program',
@@ -642,24 +739,34 @@ class AnvioDocs(AnvioPrograms, AnvioArtifacts):
             d['program']['requires'] = program_provides_requires_dict[program_name]['requires']
             d['program']['provides'] = program_provides_requires_dict[program_name]['provides']
             d['program']['icon'] = '../../images/icons/%s.png' % 'PROGRAM'
+            d['program']['authors'] = self.get_HTML_formatted_authors_data(program)
             d['artifacts'] = self.artifacts_info
 
             if anvio.DEBUG:
+                self.progress.reset()
                 run.warning(None, 'THE OUTPUT DICT')
                 import json
                 print(json.dumps(d, indent=2))
 
+            self.progress.update(f"'{program_name}' ... rendering ...", increment=False)
             program_output_dir = filesnpaths.gen_output_directory(os.path.join(self.programs_output_dir, program_name))
             output_file_path = os.path.join(program_output_dir, 'index.md')
             open(output_file_path, 'w').write(SummaryHTMLOutput(d, r=run, p=progress).render())
 
             # create the program network, too
+            self.progress.update(f"'{program_name}' ... rendering ... network json ...", increment=False)
+            program_output_dir = filesnpaths.gen_output_directory(os.path.join(self.programs_output_dir, program_name))
             program_network = ProgramsNetwork(argparse.Namespace(output_file=os.path.join(program_output_dir, "network.json"), program_names_to_focus=program_name), r=terminal.Run(verbose=False))
             program_network.generate()
+
+        self.progress.end()
 
 
     def generate_index_page(self):
         """Generates the index page for help where all programs and artifacts are listed"""
+
+        self.progress.new("Index page")
+        self.progress.update('...')
 
         # let's add the 'path' for each artifact to simplify
         # access from the template:
@@ -669,7 +776,7 @@ class AnvioDocs(AnvioPrograms, AnvioArtifacts):
         # please note that artifacts get a fancy dictionary with everything, while programs get a crappy tuples list.
         # if we need to improve the functionality of the help index page, we may need to update programs
         # to a fancy dictionary, too.
-        d = {'programs': [(p, 'programs/%s' % p, self.programs[p].meta_info['description']['value']) for p in self.programs],
+        d = {'programs': [(p, 'programs/%s' % p, self.programs[p].meta_info['description']['value'], self.get_HTML_formatted_authors_data_mini(self.programs[p])) for p in self.programs],
              'artifacts': self.artifacts_info,
              'artifact_types': self.artifact_types,
              'meta': {'summary_type': 'programs_and_artifacts_index',
@@ -679,8 +786,13 @@ class AnvioDocs(AnvioPrograms, AnvioArtifacts):
 
         d['program_provides_requires'] = self.get_program_requires_provides_dict(prefix='')
 
+        self.progress.update('Rendering...')
         output_file_path = os.path.join(self.output_directory_path, 'index.md')
+
+        self.progress.update('Writing...')
         open(output_file_path, 'w').write(SummaryHTMLOutput(d, r=run, p=progress).render())
+
+        self.progress.end()
 
 
 class ProgramsNetwork(AnvioPrograms):
@@ -801,10 +913,10 @@ class ProgramsVignette(AnvioPrograms):
             output = utils.run_command_STDIN('%s --help --quiet' % (program.program_path), log_file, '').split('\n')
 
             if anvio.DEBUG:
-                    usage, description, params, output = parse_help_output(output)
+                    usage, params, output = parse_help_output(output)
             else:
                 try:
-                    usage, description, params, output = parse_help_output(output)
+                    usage, params, output = parse_help_output(output)
                 except Exception as e:
                     progress.end()
                     run.warning("The program '%s' does not seem to have the expected help menu output. Skipping to the next. "
@@ -812,7 +924,7 @@ class ProgramsVignette(AnvioPrograms):
                     continue
 
             d[program.name] = {'usage': usage,
-                               'description': description,
+                               'description': program.meta_info['description']['value'],
                                'params': params,
                                'tags': program.meta_info['tags']['value'],
                                'resources': program.meta_info['resources']['value']}

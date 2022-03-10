@@ -15,8 +15,7 @@ __copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
-__maintainer__ = "Quentin Clayssen"
-__email__ = "quentin.clayssen@gmail.com"
+__authors__ = ['meren', 'qclayssen']
 __requires__ = ['profile-db', 'contigs-db', 'scgs-taxonomy', 'collection', 'bin', 'metagenomes']
 __provides__ = ['genome-taxonomy', 'genome-taxonomy-txt']
 __resources__ = [("Usage examples and warnings", "http://merenlab.org/scg-taxonomy")]
@@ -87,6 +86,7 @@ if __name__ == '__main__':
 
     groupE = parser.add_argument_group('AUTHORITY', "Assert your dominance.")
     groupE.add_argument(*anvio.A('scg-name-for-metagenome-mode'), **anvio.K('scg-name-for-metagenome-mode'))
+    groupE.add_argument(*anvio.A('report-scg-sequences-file-prefix'), **anvio.K('report-scg-sequences-file-prefix'))
     groupE.add_argument(*anvio.A('report-scg-frequencies'), **anvio.K('report-scg-frequencies'))
     groupE.add_argument(*anvio.A('just-do-it'), **anvio.K('just-do-it'))
 

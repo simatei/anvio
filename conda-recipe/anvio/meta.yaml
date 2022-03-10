@@ -1,4 +1,4 @@
-{% set version = "7" %}
+{% set version = "7.1_dev" %}
 
 package:
   name: anvio
@@ -34,6 +34,7 @@ requirements:
     - r-optparse
     - bioconductor-qvalue
     - fasttree
+    - vmatch
 
 test:
   commands:

@@ -19,6 +19,20 @@ __maintainer__ = "A. Murat Eren"
 __email__ = "a.murat.eren@gmail.com"
 __status__ = "Development"
 
+
+# these are the atomic data that are generated for each contig profiled
+# based on read recruitment results. anvio/contigops.py has the details:
+essential_data_fields_for_anvio_profiles = ['std_coverage',
+                                            'mean_coverage',
+                                            'mean_coverage_Q2Q3',
+                                            'detection',
+                                            'abundance',
+                                            'variability']
+
+# this is to distinguish fields that are often useless for clustering ops
+# and other purposes
+IS_ESSENTIAL_FIELD = lambda f: (not f.startswith('__')) and (f not in ["contig", "GC_content", "length"])
+
 default_pdb_database_path = os.path.join(os.path.dirname(anvio.__file__), 'data/misc/PDB.db')
 default_modeller_database_dir = os.path.join(os.path.dirname(anvio.__file__), 'data/misc/MODELLER/db')
 default_modeller_scripts_dir = os.path.join(os.path.dirname(anvio.__file__), 'data/misc/MODELLER/scripts')
@@ -63,13 +77,7 @@ default_anticodons_for_taxonomy = ['AAA', 'AAC', 'AAG', 'AAT', 'ACA', 'ACC', 'AC
                                    'TTT']
 default_hmm_source_for_trna_genes = set(["Transfer_RNAs"])
 
-THREEPRIME_VARIANTS = ['CCA', 'CC', 'C',
-                       'CCAA', 'CCAC', 'CCAG', 'CCAT',
-                       'CCAAA', 'CCAAC', 'CCAAG', 'CCAAT',
-                       'CCACA', 'CCACC', 'CCACG', 'CCACT',
-                       'CCAGA', 'CCAGC', 'CCAGG', 'CCAGT',
-                       'CCATA', 'CCATC', 'CCATG', 'CCATT']
-
+# The following block of constants are used in the tRNA-seq workflow.
 TRNA_FEATURE_NAMES = ['trna_his_position_0',
                       'acceptor_stem',
                       'fiveprime_acceptor_stem_sequence',
@@ -94,8 +102,9 @@ TRNA_FEATURE_NAMES = ['trna_his_position_0',
                       'threeprime_t_stem_sequence',
                       'threeprime_acceptor_stem_sequence',
                       'discriminator',
-                      'acceptor']
+                      'threeprime_terminus']
 TRNA_SEED_FEATURE_THRESHOLD_CHOICES = TRNA_FEATURE_NAMES[TRNA_FEATURE_NAMES.index('acceptor_stem'): TRNA_FEATURE_NAMES.index('anticodon_loop') + 1]
+TRNASEQ_CHECKPOINTS = ('profile', 'normalize', 'map_fragments', 'substitutions', 'indels')
 
 default_port_number = int(os.environ['ANVIO_PORT']) if 'ANVIO_PORT' in os.environ else 8080
 
@@ -119,12 +128,45 @@ max_num_items_for_hierarchical_clustering = 20000
 # we use uint16 as dtype for numpy arrays when we work on & store coverages
 # which has limit of 65536, so this constant needs to be smaller than that.
 # If you change this value please change all dtypes.
+# (This does not apply to the tRNA-seq workflow, which stores coverages as uint32.)
 max_depth_for_coverage = 60000
 
 # default methods for hierarchical cluster analyses
 distance_metric_default = 'euclidean'
 linkage_method_default = 'ward'
 
+# The purpose of the `fetch_filters` dictionary below is to filter reads as they are
+# read from BAM files especially during anvi'o profiling (the primary client of this
+# dictionary is `anvio/bamops.py`). Essentially, any combination of the following
+# properties defined in the `read` object returned by the `fetch` function of pysam
+# can be added to this dictionary to create new filters that are then globally applied
+# to 'fetched' reads during profiling to exclude those that return `false`:
+#
+#     >>> 'aend', 'alen', 'aligned_pairs', 'bin', 'blocks', 'cigar', 'cigarstring', 'cigartuples',
+#         'compare', 'flag', 'from_dict', 'fromstring', 'get_aligned_pairs', 'get_blocks', 'get_cigar_stats',
+#         'get_forward_qualities', 'get_forward_sequence', 'get_overlap', 'get_reference_positions',
+#         'get_reference_sequence', 'get_tag', 'get_tags', 'has_tag', 'header', 'infer_query_length',
+#         'infer_read_length', 'inferred_length', 'is_duplicate', 'is_paired', 'is_proper_pair',
+#         'is_qcfail', 'is_read1', 'is_read2', 'is_reverse', 'is_secondary', 'is_supplementary',
+#         'is_unmapped', 'isize', 'mapping_quality', 'mapq', 'mate_is_reverse', 'mate_is_unmapped', 'mpos',
+#         'mrnm', 'next_reference_id', 'next_reference_name', 'next_reference_start', 'opt', 'overlap', 'pnext',
+#         'pos', 'positions', 'qend', 'qlen', 'qname', 'qqual', 'qstart', 'qual', 'query', 'query_alignment_end',
+#         'query_alignment_length', 'query_alignment_qualities', 'query_alignment_sequence',
+#         'query_alignment_start', 'query_length', 'query_name', 'query_qualities', 'query_sequence',
+#         'reference_end', 'reference_id', 'reference_length', 'reference_name', 'reference_start', 'rlen',
+#         'rname', 'rnext', 'seq', 'setTag', 'set_tag', 'set_tags', 'tags', 'template_length', 'tid', 'tlen',
+#         'to_dict', 'to_string', 'tostring'
+#
+# Please note that these variable names may change across versions of pysam. See anvio/bamops.py for most
+# up-to-date usage of these filters since we are terrible at updating comments elsewhere in the code after
+# making significant changes to our modules :/
+fetch_filters = {None                 : None,
+                 'double-forwards'    : lambda x: x.is_paired and not x.is_reverse and not x.mate_is_reverse and not x.mate_is_unmapped,
+                 'double-reverses'    : lambda x: x.is_paired and x.is_reverse and x.mate_is_reverse and not x.mate_is_unmapped,
+                 'inversions'         : lambda x: (x.is_paired and not x.is_reverse and not x.mate_is_reverse and not x.mate_is_unmapped) or \
+                                                  (x.is_paired and x.is_reverse and x.mate_is_reverse and not x.mate_is_unmapped) and (abs(x.tlen) < 2000),
+                 'single-mapped-reads': lambda x: x.mate_is_unmapped,
+                 'distant-pairs-1K'   : lambda x: x.is_paired and not x.mate_is_unmapped and abs(x.tlen) > 1000}
 
 # Whether a cigarstring operation consumes the read, reference, or both
 #
@@ -190,8 +232,6 @@ for dir in [d.strip('/').split('/')[-1] for d in glob.glob(os.path.join(clusteri
     for config in glob.glob(os.path.join(clustering_configs_dir, dir, '*')):
         clustering_configs[dir][os.path.basename(config)] = config
 
-IS_ESSENTIAL_FIELD = lambda f: (not f.startswith('__')) and (f not in ["contig", "GC_content", "length"])
-IS_AUXILIARY_FIELD = lambda f: f.startswith('__')
 allowed_chars = string.ascii_letters + string.digits + '_' + '-' + '.'
 digits = string.digits
 complements = str.maketrans('acgtrymkbdhvACGTRYMKBDHV', 'tgcayrkmvhdbTGCAYRKMVHDB')
@@ -199,42 +239,40 @@ complements = str.maketrans('acgtrymkbdhvACGTRYMKBDHV', 'tgcayrkmvhdbTGCAYRKMVHD
 unambiguous_nucleotides = set(list('ATCG'))
 nucleotides = sorted(list(unambiguous_nucleotides)) + ['N']
 
-WC_base_pairs = {
-    'A': ('T', ),
-    'T': ('A', ),
-    'C': ('G', ),
-    'G': ('C', ),
-    'N': ('', )
+WC_BASE_PAIRS = {
+    'A': 'T',
+    'T': 'A',
+    'C': 'G',
+    'G': 'C'
 }
 # In tRNA, wobble base pairing, including G/U, is common
 WC_PLUS_WOBBLE_BASE_PAIRS = {
     'A': ('T', ),
     'T': ('A', 'G'),
     'C': ('G', ),
-    'G': ('C', 'T'),
-    'N': ('N', )
+    'G': ('C', 'T')
 }
 
-AA_atomic_composition = Counter({'Ala': {"C":3,  "H":7,  "N":1, "O":2, "S":0},
-                                 'Arg': {"C":6,  "H":14, "N":4, "O":2, "S":0},
-                                 'Asn': {"C":4,  "H":8,  "N":2, "O":3, "S":0},
-                                 'Asp': {"C":4,  "H":7,  "N":1, "O":4, "S":0},
-                                 'Cys': {"C":3,  "H":7,  "N":1, "O":2, "S":1},
-                                 'Gln': {"C":5,  "H":10, "N":2, "O":3, "S":0},
-                                 'Glu': {"C":5,  "H":9,  "N":1, "O":4, "S":0},
-                                 'Gly': {"C":2,  "H":5,  "N":1, "O":2, "S":0},
-                                 'His': {"C":6,  "H":9,  "N":3, "O":2, "S":0},
-                                 'Ile': {"C":6,  "H":13, "N":1, "O":2, "S":0},
-                                 'Leu': {"C":6,  "H":13, "N":1, "O":2, "S":0},
-                                 'Lys': {"C":6,  "H":14, "N":2, "O":2, "S":0},
-                                 'Met': {"C":5,  "H":11, "N":1, "O":2, "S":1},
-                                 'Phe': {"C":9,  "H":11, "N":1, "O":2, "S":0},
-                                 'Pro': {"C":5,  "H":9,  "N":1, "O":2, "S":0},
-                                 'Ser': {"C":3,  "H":7,  "N":1, "O":3, "S":0},
-                                 'Thr': {"C":4,  "H":9,  "N":1, "O":3, "S":0},
-                                 'Trp': {"C":11, "H":12, "N":2, "O":2, "S":0},
-                                 'Tyr': {"C":9,  "H":11, "N":1, "O":3, "S":0},
-                                 'Val': {"C":5,  "H":11, "N":1, "O":2, "S":0}})
+AA_atomic_composition = {'Ala': Counter({"C":3,  "H":7,  "N":1, "O":2, "S":0}),
+                         'Arg': Counter({"C":6,  "H":14, "N":4, "O":2, "S":0}),
+                         'Asn': Counter({"C":4,  "H":8,  "N":2, "O":3, "S":0}),
+                         'Asp': Counter({"C":4,  "H":7,  "N":1, "O":4, "S":0}),
+                         'Cys': Counter({"C":3,  "H":7,  "N":1, "O":2, "S":1}),
+                         'Gln': Counter({"C":5,  "H":10, "N":2, "O":3, "S":0}),
+                         'Glu': Counter({"C":5,  "H":9,  "N":1, "O":4, "S":0}),
+                         'Gly': Counter({"C":2,  "H":5,  "N":1, "O":2, "S":0}),
+                         'His': Counter({"C":6,  "H":9,  "N":3, "O":2, "S":0}),
+                         'Ile': Counter({"C":6,  "H":13, "N":1, "O":2, "S":0}),
+                         'Leu': Counter({"C":6,  "H":13, "N":1, "O":2, "S":0}),
+                         'Lys': Counter({"C":6,  "H":14, "N":2, "O":2, "S":0}),
+                         'Met': Counter({"C":5,  "H":11, "N":1, "O":2, "S":1}),
+                         'Phe': Counter({"C":9,  "H":11, "N":1, "O":2, "S":0}),
+                         'Pro': Counter({"C":5,  "H":9,  "N":1, "O":2, "S":0}),
+                         'Ser': Counter({"C":3,  "H":7,  "N":1, "O":3, "S":0}),
+                         'Thr': Counter({"C":4,  "H":9,  "N":1, "O":3, "S":0}),
+                         'Trp': Counter({"C":11, "H":12, "N":2, "O":2, "S":0}),
+                         'Tyr': Counter({"C":9,  "H":11, "N":1, "O":3, "S":0}),
+                         'Val': Counter({"C":5,  "H":11, "N":1, "O":2, "S":0})}
 
 # taken from http://prowl.rockefeller.edu/aainfo/volume.htm
 # volume reference: A.A. Zamyatin, Protein Volume in Solution, Prog. Biophys. Mol. Biol. 24(1972)107-123.
@@ -281,6 +319,28 @@ AA_to_codons = Counter({'Ala': ['GCA', 'GCC', 'GCG', 'GCT'],
                         'Trp': ['TGG'],
                         'Tyr': ['TAC', 'TAT'],
                         'Val': ['GTA', 'GTC', 'GTG', 'GTT']})
+
+AA_to_anticodons = Counter({'Ala': ['AGC', 'CGC', 'GGC', 'TGC'],
+                            'Arg': ['ACG', 'CCG', 'CCT', 'GCG', 'TCG', 'TCT'],
+                            'Asn': ['ATT', 'GTT'],
+                            'Asp': ['ATC', 'GTC'],
+                            'Cys': ['ACA', 'GCA'],
+                            'Gln': ['CTG', 'TTG'],
+                            'Glu': ['CTC', 'TTC'],
+                            'Gly': ['ACC', 'CCC', 'GCC', 'TCC'],
+                            'His': ['ATG', 'GTG'],
+                            'Ile': ['AAT', 'GAT', 'TAT'],
+                            'Leu': ['AAG', 'CAA', 'CAG', 'GAG', 'TAA', 'TAG'],
+                            'Lys': ['CTT', 'TTT'],
+                            'Met': ['CAT'],
+                            'Phe': ['AAA', 'GAA'],
+                            'Pro': ['AGG', 'CGG', 'GGG', 'TGG'],
+                            'STP': ['CTA', 'TCA', 'TTA'],
+                            'Ser': ['ACT', 'AGA', 'CGA', 'GCT', 'GGA', 'TGA'],
+                            'Thr': ['AGT', 'CGT', 'GGT', 'TGT'],
+                            'Trp': ['CCA'],
+                            'Tyr': ['ATA', 'GTA'],
+                            'Val': ['AAC', 'CAC', 'GAC', 'TAC']})
 
 AA_to_single_letter_code = Counter({'Ala': 'A', 'Arg': 'R', 'Asn': 'N', 'Asp': 'D',
                                     'Cys': 'C', 'Gln': 'Q', 'Glu': 'E', 'Gly': 'G',

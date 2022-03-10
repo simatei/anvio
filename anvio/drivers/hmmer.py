@@ -200,12 +200,19 @@ class HMMer:
 
         num_parts = len(self.target_files_dict[target])
         cores_per_process = 1
+        original_num_threads_requested = None
         if num_parts < self.num_threads_to_use:
             cores_per_process = self.num_threads_to_use // num_parts
 
             self.run.warning(f"You requested {P('core', self.num_threads_to_use)} but there were only {P('sequence', num_parts)} "
                              f"in the FASTA file for the target '{target}'. Anvi'o will use {P('process', num_parts, sfp='es')} "
                              f"with {P('core', cores_per_process)} instead. And that's that.")
+
+            # if we need to change the number of threads for a SINGLE run, then we need to keep
+            # in mind and set the originally reqeusted number of threads. not doing that leads
+            # to an extremely tricky bug that is described here thanks to help from Daan Speth:
+            # https://github.com/merenlab/anvio/issues/1748
+            original_num_threads_requested = self.num_threads_to_use
             self.num_threads_to_use = num_parts
 
         if alphabet in ['DNA', 'RNA'] and self.program_to_use == 'hmmsearch':
@@ -317,6 +324,14 @@ class HMMer:
         for worker in workers:
             worker.terminate()
 
+        self.progress.end()
+
+        if original_num_threads_requested:
+            self.num_threads_to_use = original_num_threads_requested
+            self.run.info_single(f'Done with {source} 🎊 (and num threads requested is set back to {self.num_threads_to_use}).', level=0, nl_before=1, nl_after=1, mc="cyan")
+        else:
+            self.run.info_single(f'Done with {source} 🎊', level=0, nl_before=1, nl_after=1, mc="cyan")
+
         output_file_paths = []
         for output in desired_output:
             if hmmer_output_dir:
@@ -334,8 +349,6 @@ class HMMer:
                 output_file_path = output_file_path if num_raw_hits else None
 
             output_file_paths.append(output_file_path)
-
-        self.progress.end()
 
         # Return output path as string if desired_output is len 1. Else return tuple of output paths
         output = output_file_paths[0] if len(output_file_paths) == 1 else tuple(output_file_paths)

@@ -79,6 +79,7 @@ class Pangenome(object):
         self.description_file_path = A('description')
         self.skip_hierarchical_clustering = A('skip_hierarchical_clustering')
         self.enforce_hierarchical_clustering = A('enforce_hierarchical_clustering')
+        self.enforce_the_analysis_of_excessive_number_of_genomes = anvio.USER_KNOWS_IT_IS_NOT_A_GOOD_IDEA
 
         if not self.project_name:
             raise ConfigError("Please set a project name using --project-name or -n.")
@@ -274,6 +275,8 @@ class Pangenome(object):
 
 
     def gen_mcl_input(self, blastall_results):
+        self.run.warning(None, header="MCL INPUT", lc="green")
+
         self.progress.new('Processing search results')
         self.progress.update('...')
 
@@ -390,6 +393,7 @@ class Pangenome(object):
         mcl_input.close()
 
         self.progress.end()
+
         self.run.info('Filtered search results', '%s edges stored' % pp(num_edges_stored))
         self.run.info('MCL input', '%s' % mcl_input_file_path)
 
@@ -471,23 +475,19 @@ class Pangenome(object):
         ########################################################################################
         #                           STORING FILTERED DATA IN THE DB
         ########################################################################################
-        table_structure=['gene_cluster'] + sorted(self.genomes.keys())
-        table_types=['text'] + ['numeric'] * len(self.genomes)
         TablesForViews(self.pan_db_path).create_new_view(
-                                        data_dict=self.view_data,
+                                        view_data=self.view_data,
                                         table_name='gene_cluster_frequencies',
-                                        table_structure=table_structure,
-                                        table_types=table_types,
-                                        view_name = 'gene_cluster_frequencies')
+                                        view_name = 'gene_cluster_frequencies',
+                                        from_matrix_form=True)
 
         TablesForViews(self.pan_db_path).create_new_view(
-                                        data_dict=self.view_data_presence_absence,
+                                        view_data=self.view_data_presence_absence,
                                         table_name='gene_cluster_presence_absence',
-                                        table_structure=table_structure,
-                                        table_types=table_types,
-                                        view_name = 'gene_cluster_presence_absence')
+                                        view_name = 'gene_cluster_presence_absence',
+                                        from_matrix_form=True)
 
-        item_additional_data_table = miscdata.TableForItemAdditionalData(self.args)
+        item_additional_data_table = miscdata.TableForItemAdditionalData(self.args, r=terminal.Run(verbose=False))
         item_additional_data_keys = ['num_genomes_gene_cluster_has_hits', 'num_genes_in_gene_cluster', 'max_num_paralogs', 'SCG']
         item_additional_data_table.add(self.additional_view_data, item_additional_data_keys, skip_check_names=True)
         #                                                                                    ^^^^^^^^^^^^^^^^^^^^^
@@ -530,7 +530,7 @@ class Pangenome(object):
 
             order_name = 'Forced synteny <> %s' % genome_name
 
-            dbops.add_items_order_to_db(self.pan_db_path, order_name, ','.join(gene_clusters_order_based_on_genome_synteny), order_data_type_newick=False, run=self.run)
+            dbops.add_items_order_to_db(self.pan_db_path, order_name, ','.join(gene_clusters_order_based_on_genome_synteny), order_data_type_newick=False, run=terminal.Run(verbose=False))
 
         gene_cluster_gene_cluster_edges = []
         # network description of gene_cluster-gene_cluster relationships given the gene synteny.
@@ -582,10 +582,10 @@ class Pangenome(object):
 
             dbops.do_hierarchical_clustering_of_items(self.pan_db_path, updated_clustering_configs, database_paths={'PAN.db': self.pan_db_path},\
                                                       input_directory=self.output_dir, default_clustering_config=constants.pan_default,\
-                                                      distance=self.distance, linkage=self.linkage, run=self.run, progress=self.progress)
+                                                      distance=self.distance, linkage=self.linkage, run=terminal.Run(verbose=False), progress=self.progress)
 
 
-    def populate_gene_cluster_homogeneity_index(self, gene_clusters_dict):
+    def populate_gene_cluster_homogeneity_index(self, gene_clusters_dict, gene_clusters_failed_to_align=set([])):
         if self.skip_alignments:
             self.run.warning('Skipping homogeneity calculations because gene clusters are not alligned.')
             return
@@ -594,17 +594,19 @@ class Pangenome(object):
             self.run.warning("Skipping homogeneity calculations per the '--skip-homogeneity' flag.")
             return
 
-        pan = dbops.PanSuperclass(args=self.args, r=self.run, p=self.progress)
+        pan = dbops.PanSuperclass(args=self.args, r=terminal.Run(verbose=False), p=self.progress)
         gene_cluster_names = set(list(gene_clusters_dict.keys()))
 
-        d = pan.compute_homogeneity_indices_for_gene_clusters(gene_cluster_names=gene_cluster_names, num_threads=self.num_threads)
+        d = pan.compute_homogeneity_indices_for_gene_clusters(gene_cluster_names=gene_cluster_names,
+                                                              gene_clusters_failed_to_align=gene_clusters_failed_to_align,
+                                                              num_threads=self.num_threads)
 
         if d is None:
             self.run.warning("Anvi'o received an empty dictionary for homogeneity indices. Not good :/ Returning empty handed,\
                               without updating anything in the pan database...")
             return
 
-        miscdata.TableForItemAdditionalData(self.args).add(d, ['functional_homogeneity_index', 'geometric_homogeneity_index', 'combined_homogeneity_index'], skip_check_names=True)
+        miscdata.TableForItemAdditionalData(self.args, r=terminal.Run(verbose=False)).add(d, ['functional_homogeneity_index', 'geometric_homogeneity_index', 'combined_homogeneity_index'], skip_check_names=True)
 
 
     def populate_layers_additional_data_and_orders(self):
@@ -650,8 +652,8 @@ class Pangenome(object):
 
         self.progress.end()
 
-        miscdata.TableForLayerOrders(self.args).add(layer_orders_data_dict)
-        miscdata.TableForLayerAdditionalData(self.args).add(layers_additional_data_dict, layers_additional_data_keys)
+        miscdata.TableForLayerOrders(self.args, r=terminal.Run(verbose=False)).add(layer_orders_data_dict)
+        miscdata.TableForLayerAdditionalData(self.args, r=terminal.Run(verbose=False)).add(layers_additional_data_dict, layers_additional_data_keys)
 
 
     def sanity_check(self):
@@ -670,6 +672,21 @@ class Pangenome(object):
         if len(self.genomes) < 2:
             raise ConfigError("There must be at least two genomes for this workflow to work. You have like '%d' of them :/" \
                     % len(self.genomes))
+
+        if len(self.genomes) > 100:
+            if self.enforce_the_analysis_of_excessive_number_of_genomes:
+                self.run.warning(f"Because you asked for it, anvi'o WILL analyze your {pp(len(self.genomes))} genomes. Perhaps it will "
+                                 f"fail, but it will fail while trying.", header="YOU HAVE USED YOUR AUTHORITY ⚔️")
+            else:
+                raise ConfigError(f"Sorry for making you wait this long to tell you this, but you have a total of {pp(len(self.genomes))} "
+                                  f"genomes to process, and anvi'o may not be the best platform to do that. The anvi'o pangenomics workflow "
+                                  f"is designed for interactive and in-depth investigations of microbial pangenomes. While one can "
+                                  f"certainly perform an in-depth investigation of their {pp(len(self.genomes))} genomes by turning them "
+                                  f"into a pangenome, they will unlikely manage to do it with anvi'o with more than about 100 genomes. "
+                                  f"We can't stop you if you insist running a pangenomic analyses on your genomes ANYWAY. For instance, "
+                                  f"you can easily force anvi'o to start the analysis using the flag `--I-know-this-is-not-a-good-idea`. "
+                                  f"But by using that flag, you will be forfeiting your privilege to complain to anvi'o developers if "
+                                  f"something goes wrong with your analyses :)")
 
         if self.skip_alignments and self.align_with:
             raise ConfigError("You are asking anvi'o to skip aligning sequences within your gene clusters, and then you "
@@ -704,8 +721,6 @@ class Pangenome(object):
         pan_db.db.set_meta_value('num_gene_clusters', len(gene_clusters_dict))
         pan_db.db.set_meta_value('num_genes_in_gene_clusters', num_genes_in_gene_clusters)
         pan_db.disconnect()
-
-        self.run.info('gene clusters info', '%d gene_clusters stored in the database' % len(gene_clusters_dict))
 
 
     def gen_gene_clusters_dict_from_mcl_clusters(self, mcl_clusters):
@@ -766,9 +781,13 @@ class Pangenome(object):
             worker.start()
 
         received_gene_clusters = 0
+        unsuccessful_alignments = set([])
         while received_gene_clusters < num_non_singleton_gene_clusters:
             try:
                 gene_clusters_item = output_queue.get()
+
+                if not gene_clusters_item['alignment_was_successful']:
+                    unsuccessful_alignments.add(gene_clusters_item['name'])
 
                 if gene_clusters_item:
                     # worker returns None if there is nothing to align
@@ -776,6 +795,7 @@ class Pangenome(object):
                     gene_clusters_dict[gene_clusters_item['name']] = gene_clusters_item['entry']
 
                 if self.debug:
+                    print()
                     print(json.dumps(gene_clusters_item, indent=2))
 
                 received_gene_clusters += 1
@@ -792,7 +812,7 @@ class Pangenome(object):
 
         self.progress.end()
 
-        return gene_clusters_dict
+        return gene_clusters_dict, unsuccessful_alignments
 
 
     @staticmethod
@@ -823,11 +843,14 @@ class Pangenome(object):
                 sequence = genomes_storage.get_gene_sequence(gene_entry['genome_name'], gene_entry['gene_caller_id'])
                 gene_sequences_in_gene_cluster.append(('%s_%d' % (gene_entry['genome_name'], gene_entry['gene_caller_id']), sequence),)
 
+            alignment_was_successful = False
+
             # sometimes alignments fail, and because pangenomic analyses can take forever,
             # everything goes into the trash bin. to prevent that, here we have a try/except
             # block with lots of warnings if something goes wrong.
             try:
                 alignments = aligner(run=r).run_stdin(gene_sequences_in_gene_cluster)
+                alignment_was_successful = True
             except:
                 # realm of sad face. before we continue to spam the user with error messages,
                 # we turn our gene sequences to alignments without alignments. this worker will
@@ -839,26 +862,16 @@ class Pangenome(object):
                 # constructing our #sad:
                 if anvio.DEBUG:
                     temp_file_path = filesnpaths.get_temp_file_path(prefix='ANVIO_GC_%s' % (gene_cluster_name))
-                    with open(temp_file_path, 'w') as output:
+                    with open(temp_file_path, 'w') as reporting_file:
                         for tpl in gene_sequences_in_gene_cluster:
-                            output.write('>%s\n%s\n' % (tpl[0], tpl[1]))
-                    debug_info = "The %d sequences in gene cluster %s are stored in the temporary file '%s'" % \
-                                        (len(gene_sequences_in_gene_cluster), gene_cluster_name, temp_file_path)
-                else:
-                    debug_info = "If you re-run your last command with a `--debug` flag, anvi'o will generate more\
-                                  information for you about the contenets of this gene cluster (but if you are seeing\
-                                  millions of these warnings, it may not be a good idea since with the `--debug` flag\
-                                  anvi'o will generate a FASTA file in a temporary directory with the contents of the\
-                                  gene cluster, and will not attempt to delete them later)."
+                            reporting_file.write('>%s\n%s\n' % (tpl[0], tpl[1]))
 
-                run.warning("VERY BAD NEWS. The alignment of sequences with '%s' in the gene cluster '%s' failed "
-                            "for some reason. Since the real answer to 'why' is too deep in the matrix, there is "
-                            "no reliable solution for anvi'o to find it for you, BUT THIS WILL AFFECT YOUR SCIENCE "
-                            "GOING FORWARD, SO YOU SHOULD CONSIDER ADDRESSING THIS ISSUE FIRST. %s" % \
-                                                       (aligner.__name__, gene_cluster_name, debug_info), nl_before=1)
+                    progress.reset()
+                    run.warning(f"'{temp_file_path}' contains raw sequences for {len(gene_sequences_in_gene_cluster)} genes "
+                                f"{aligner.__name__} couldn't align :/", header=f"FAILED ALIGNMENT FOR GENE CLUSTER '{gene_cluster_name}'",
+                                lc="green", nl_before=1)
 
-
-            output = {'name': gene_cluster_name, 'entry': copy.deepcopy(gene_clusters_dict[gene_cluster_name])}
+            output = {'name': gene_cluster_name, 'alignment_was_successful': alignment_was_successful, 'entry': copy.deepcopy(gene_clusters_dict[gene_cluster_name])}
             for gene_entry in output['entry']:
                 gene_entry['alignment_summary'] = utils.summarize_alignment(alignments['%s_%d' % (gene_entry['genome_name'], gene_entry['gene_caller_id'])])
 
@@ -902,7 +915,29 @@ class Pangenome(object):
         del mcl_clusters
 
         # compute alignments for genes within each gene_cluster (or don't)
-        gene_clusters_dict = self.compute_alignments_for_gene_clusters(gene_clusters_dict)
+        gene_clusters_dict, unsuccessful_alignments = self.compute_alignments_for_gene_clusters(gene_clusters_dict)
+
+        if len(unsuccessful_alignments):
+            if anvio.DEBUG:
+               self.run.warning(f"The alignment of sequences failed for {len(unsuccessful_alignments)} of the total {len(gene_clusters_dict)} "
+                                f"gene clusters anvi'o identified in your pangenome, and you can find the FASTA files for them in your logs "
+                                f"above. SAD DAY FOR EVERYONE.", header="GENE CLUSTERS SEQUENCE ALIGNMENT WARNING")
+            else:
+               self.run.warning(f"SOME BAD NEWS :/ The alignment of sequences failed for {len(unsuccessful_alignments)} of the total "
+                                f"{len(gene_clusters_dict)} gene clusters anvi'o identified in your pangenome :/ This often happens "
+                                f"when you have extremely long genes (often due to improper gene calling across scaffolds) or gene "
+                                f"clusters with extremely large number of genes (often happens with transposons or other mobile elements). "
+                                f"This is not the end of the world, since most things will continue to work. But you will be missing some "
+                                f"things for these gene clusters, including gene cluster functional and geometric homogeneity calculations "
+                                f"(which will have the value of `-1` to help you parse them out later in your downstream analyses). Even "
+                                f"the gene clusters failed at the alignment step will show up in all your downstream analyses. But the fact "
+                                f"that some of your gene clusters will not have any alignments may affect your science downstream depending "
+                                f"on what you wish to do with them (if you are not sure, come to anvi'o slack, and tell us about what you "
+                                f"want to do with your pangenome so we can discuss more). Additionally, if you would like to see what is going "
+                                f"wrong with those gene clusters that are not aligned well, you can re-run the program with the `--debug` "
+                                f"flag, upon which anvi'o will anvi'o will store all the sequences in gene clusters that filed to align "
+                                f"into temporary FASTA files and will print out their locations. Here is the name of those gene clusters: "
+                                f"{', '.join(unsuccessful_alignments)}.", header="GENE CLUSTERS SEQUENCE ALIGNMENT WARNING")
 
         # populate the pan db with results
         gene_clusters_dict = self.process_gene_clusters(gene_clusters_dict)
@@ -920,8 +955,33 @@ class Pangenome(object):
         self.populate_layers_additional_data_and_orders()
 
         # work with gene cluster homogeneity index
-        self.populate_gene_cluster_homogeneity_index(gene_clusters_dict)
+        self.populate_gene_cluster_homogeneity_index(gene_clusters_dict, gene_clusters_failed_to_align=unsuccessful_alignments)
+
+        # let people know if they have too much data for their own comfort
+        if len(gene_clusters_dict) > 20000 or len(self.genomes) > 150:
+            if len(gene_clusters_dict) > 20000 and len(self.genomes) > 150:
+                _ = "gene clusters and genomes"
+            elif len(gene_clusters_dict) > 20000:
+                _ = "gene clusters"
+            else:
+                _ = "genomes"
+
+            self.run.warning(f"It seems you have a lot of {_} in this pan database :) It is all good! But please be aware that you may "
+                             f"run into performance issues when you try to interactively visaulize these data using `anvi-display-pan`. "
+                             f"In some cases it may even be impossible to do it, in fact. This is largely because the part of the "
+                             f"anvi'o workflow to offer interactive access to a pangenomes is not designed to accommodate very"
+                             f" large number of {_}, but rather enable in-depth exploratory analyses of pangenomes interactively. You still "
+                             f"can work with large pangenomes via the command line utilities and do a lot of science with them. If you "
+                             f"are unable to work with the interactive interface and it is critical for you, you have multiple options, "
+                             f"You can use the `--min-occurrence` flag to reduce the number of gene clusters, or use the program "
+                             f"`anvi-dereplicate-genomes` in an attempt to reduce the number of redundant genomes in your analysis. "
+                             f"If you are unsure what would be the best game plan for you, you can consider coming to the anvi'o Slack "
+                             f"channel and consult the opinion of the anvi'o community. Despite all these, it is still a good idea to run "
+                             f"`anvi-display-pan` and see what it says first.", lc="cyan", header="FRIENDLY WARNING")
 
         # done
-        self.run.info('log file', self.run.log_file_path)
+        self.run.info_single(f"Your pangenome is ready with a total of {pp(len(gene_clusters_dict))} gene clusters across "
+                             f"{len(self.genomes)} genomes 🎉", mc="green", nl_after=1)
+
+
         self.run.quit()

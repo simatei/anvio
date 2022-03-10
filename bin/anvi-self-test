@@ -22,18 +22,22 @@ __copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
-__maintainer__ = "A. Murat Eren"
-__email__ = "a.murat.eren@gmail.com"
+__authors__ = ['meren', 'semiller10', 'ekiefl', 'ivagljiva']
 __description__ = "A script for anvi'o to test itself"
 
 
-tests = {'mini'                 : ['run_mini_test.sh'],
-         'metagenomics-full'    : ['run_all_tests.sh'],
-         'pangenomics'          : ['run_pangenome_tests.sh'],
-         'interactive-interface': ['run_manual_interactive.sh'],
-         'metabolism'           : ['run_metabolism_tests.sh'],
-         'alons-classifier'     : ['run_alons_classifier_tests.sh'],
-         'trnaseq'              : ['run_trnaseq_tests.sh']}
+tests = {'mini'                  : ['run_component_tests_for_minimal_metagenomics.sh'],
+         'metagenomics-full'     : ['run_component_tests_for_metagenomics.sh'],
+         'pangenomics'           : ['run_component_tests_for_pangenomics.sh'],
+         'interactive-interface' : ['run_component_tests_for_manual_interactive.sh'],
+         'metabolism'            : ['run_component_tests_for_metabolism.sh'],
+         'display-functions'     : ['run_component_tests_for_display_functions.sh'],
+         'trnaseq'               : ['run_component_tests_for_trnaseq.sh'],
+         'workflow-contigs'      : ['run_workflow_tests_for_contigs.sh'],
+         'workflow-metagenomics' : ['run_workflow_tests_for_metagenomics.sh'],
+         'workflow-pangenomics'  : ['run_workflow_tests_for_pangenomics.sh'],
+         'workflow-phylogenomics': ['run_workflow_tests_for_phylogenomics.sh']
+         }
 
 run = terminal.Run()
 
@@ -98,8 +102,8 @@ if __name__ == '__main__':
                             f"database, profiling BAM files, or starting an interactive interface. But you are welcome to "
                             f"execute different component tests. Here is a list of what is available to you: "
                             f"{available_tests}")
-    parser.add_argument(*anvio.A('output-dir'), **anvio.K('output-dir', {"help": "If you declare an outuput dir, all your data will be "
-                            "stored in there, instead of being stored in a temporary directroy to be deleted once the tests are done. "
+    parser.add_argument(*anvio.A('output-dir'), **anvio.K('output-dir', {"help": "If you declare an output dir, all your data will be "
+                            "stored in there, instead of being stored in a temporary directory to be deleted once the tests are done. "
                             "This is particularly useful if you wish to play with general anvi'o output files"}))
     parser.add_argument(*anvio.A('no-interactive'), **anvio.K('no-interactive'))
 

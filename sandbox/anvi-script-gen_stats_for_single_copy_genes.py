@@ -11,9 +11,11 @@ any later version.
 
 Please read the COPYING file.
 """
-# __requires__ = ["contigs-db"]
-__provides__ = ["genes-stats"]
+
 __description__ = "A simple script to generate info from search tables, given a contigs-db"
+__requires__ = ["contigs-db"]
+__provides__ = ["genes-stats"]
+__authors__ = ['meren']
 
 import sys
 from anvio.argparse import ArgumentParser

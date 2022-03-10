@@ -130,7 +130,7 @@ class SequencesForHMMHits:
                 if self.bin_name:
                     header = f"A WARNING RELATED TO HMMs IN '{self.bin_name}'"
                 else:
-                    header = f"WARNING"
+                    header = "WARNING"
 
                 self.run.warning(f"While anvi'o was trying to finalize HMM hits associated with splits of interest, "
                                  f"it realized that there were one or more HMM hits that spanned through multiple splits "
@@ -172,6 +172,11 @@ class SequencesForHMMHits:
             # there are HMMs but no hits. FINE.
             self.progress.end()
             contigs_db.disconnect()
+            progress.reset()
+            self.run.warning(f"SequencesForHMMHits class here. The current database (at {contigs_db_path}) "
+                             f"contains 0 HMM hits, at least within the HMM sources or splits that were "
+                             f"requested. It might not be a problem for your case, but we just thought you should "
+                             f"know, in case it is. So there you have it.")
             return
 
         gene_caller_ids_of_interest = set([e['gene_callers_id'] for e in self.hmm_hits.values()])
@@ -401,6 +406,33 @@ class SequencesForHMMHits:
             return self.filter_hmm_sequences_dict_for_splits_to_keep_only_best_hits(hmm_sequences_dict_for_splits)
         else:
             return hmm_sequences_dict_for_splits
+
+
+    def filter_hmm_sequences_dict_to_keep_only_unique_gene_hits(self, hmm_sequences_dict_for_splits):
+        """This takes the output of `get_sequences_dict_for_hmm_hits_in_splits`, and goes through every hit
+           to remove hits that resolve to the same gene, and only keeps the one with the smallest e-value.
+
+           Say, if there are multipe HMMs hitting the same gene, this filter will only keep the one that is the
+           most significant.
+        """
+
+        hits_per_gene_caller_id = {}
+        for hit_id in hmm_sequences_dict_for_splits:
+            hit = hmm_sequences_dict_for_splits[hit_id]
+
+            if hit['gene_callers_id'] in hits_per_gene_caller_id:
+                hits_per_gene_caller_id[hit['gene_callers_id']].add(hit_id)
+            else:
+                hits_per_gene_caller_id[hit['gene_callers_id']] = set([hit_id])
+
+        for gene_callers_id in hits_per_gene_caller_id:
+            if len(hits_per_gene_caller_id[gene_callers_id]) > 1:
+                hit_ids_to_remove = [tpl[1] for tpl in sorted([(hmm_sequences_dict_for_splits[hit]['e_value'], hit) \
+                                                                    for hit in hits_per_gene_caller_id[gene_callers_id]])[1:]]
+                for hit_id_to_remove in hit_ids_to_remove:
+                    hmm_sequences_dict_for_splits.pop(hit_id_to_remove)
+
+        return hmm_sequences_dict_for_splits
 
 
     def filter_hmm_sequences_dict_for_splits_to_keep_only_best_hits(self, hmm_sequences_dict_for_splits):
@@ -786,3 +818,62 @@ class SequencesForHMMHits:
             self.__store_concatenated_hmm_sequences_into_FASTA(hmm_sequences_dict_for_splits, output_file_path, partition_file_path, wrap, separator, genes_order, align_with, just_do_it)
         else:
             self.__store_individual_hmm_sequences_into_FASTA(hmm_sequences_dict_for_splits, output_file_path, wrap, separator, genes_order, align_with)
+
+
+class NumGenomesEstimator(SequencesForHMMHits):
+    """A simple interface to get estimated number of genomes from a contigs database.
+
+    Notes for programmers
+    =====================
+    - Major changes in this class should consdier the use case example
+      in `anvio/docs/artifacts/contigs-db.md`.
+    """
+    def __init__(self, contigs_db_path, run=terminal.Run(verbose=False), progress=terminal.Progress(verbose=False)):
+        self.run = run
+        self.progress = progress
+        self.contigs_db_path = contigs_db_path
+
+        SequencesForHMMHits.__init__(self, self.contigs_db_path, run=self.run, progress=self.progress)
+
+        self.estimates_dict = self.get_num_genomes_from_SCG_sources_dict()
+
+        self.per_domain_totals = {}
+        for entry in self.estimates_dict.values():
+            if entry['domain'] not in self.per_domain_totals:
+                self.per_domain_totals[entry['domain']] = 0
+
+            self.per_domain_totals[entry['domain']] += entry['num_genomes']
+
+
+    def num_genomes(self, for_domains=[]):
+        """Higher-order estimate for the number of genomes
+
+        Parameters
+        ==========
+        for_domains, list:
+            The SCG domains you wish the get a tally for. By default, the function will return number of
+            genomes found in all domains.
+
+        Returns
+        =======
+            <num_genomes, domains>, tuple:
+                This function will return a tuple with two items. The first is the total number of genomes
+                estimated, and the second is the domains used for this estimate.
+        """
+
+        if for_domains:
+            missing_domains = [d for d in for_domains if d not in self.per_domain_totals]
+            if len(missing_domains):
+                raise ConfigError(f"One of more of the domains you have requested do not seem to be among those that "
+                                  f"anvi'o knows about \"{', '.join(missing_domains)}\". If what you are seeing is not "
+                                  f"due to a typo, this can happen if you don't have the single-copy core gene set "
+                                  f"to estimate number of genomes that belong to this domain. You perhaps do not have "
+                                  f"them because you didn't run the program `anvi-run-hmms` on your contigs-db with all "
+                                  f"the default HMM collections, or you are a dreamer who wishes some domain you are "
+                                  f"working with is total news to anvi'o. If it is the latter, please get in touch with "
+                                  f"us.")
+
+        if not for_domains:
+            for_domains = list(self.per_domain_totals.keys())
+
+        return (sum([self.per_domain_totals[d] for d in for_domains]), for_domains)

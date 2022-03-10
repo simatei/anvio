@@ -1,5 +1,5 @@
 ---
-layout: page
+layout: help
 title: Help pages for anvi'o programs and artifacts
 categories: [anvio]
 comments: false
@@ -12,13 +12,9 @@ redirect_from:
 
 Here you will find a list of all anvi'o programs and artifacts that enable constructing workflows for integrated multi 'omics investigations.
 
-If you need an introduction to the terminology used in 'omics research or in anvi'o, please take a look at <a href="http://merenlab.org/vocabulary/">our vocabulary page</a>. The anvi'o community is with you! If you have practical, technical, or science questions <a href="http://merenlab.org/2019/10/07/getting-help/">this page</a> to learn about resources available to you. If you are feeling overwhelmed, you can always scream towards the anvi'o Slack channel.
+If you need an introduction to the terminology used in 'omics research or in anvi'o, please take a look at <a href="http://merenlab.org/vocabulary/">our vocabulary page</a>. The anvi'o community is with you! If you have practical, technical, or science questions <a href="http://merenlab.org/2019/10/07/getting-help/">this page</a> to learn about resources available to you. If you are feeling overwhelmed, you can always scream towards the anvi'o {% verbatim %}{% include _slack_invitation_button.html %}{% endverbatim %}
 
-{% verbatim %}
-{% include _join-anvio-slack.html %}
-{% endverbatim %}
-
-<a href="/software/anvio/network/" target="_blank"><img src="/images/anvio-network.png" width="100%" /></a>
+<a href="/network/" target="_blank"><img src="/images/anvio-network.png" width="100%" /></a>
 
 {:.notice}
 The help contents were last updated on **{{ meta|lookup:"date" }}** for anvi'o version **{{ meta|lookup:"version" }}**.
@@ -49,7 +45,7 @@ Anvi'o programs perform atomic tasks that can be weaved together to implement co
 
 Listed below **a total of {{ programs|length }} programs**.
 
-{% for program_name, url, desc in programs %}
+{% for program_name, url, desc, authors_html in programs %}
 <div style="width:100%;">
 <table class="programs-table">
 <tbody>
@@ -60,12 +56,19 @@ Listed below **a total of {{ programs|length }} programs**.
 </tr>
 <tr>
     <td class="artifact-r-td">
-    <span class="artifact-emoji">🧀</span> {% for key, value in program_provides_requires.items %}{% if key == program_name %}{% for name, path in value|lookup:"requires" %}<span class="artifact-r" markdown="1">[{{name}}]({{path}}) <img src="images/icons/{{artifacts|lookup:name|lookup:"type"}}.png" class="artifact-icon-mini" />{% if forloop.last %} </span>{% else %}</span> {% endif %}{% endfor %}{% endif %}{% endfor %}
+    <span class="artifact-emoji">🧀</span>
+        {% for key, value in program_provides_requires.items %}{% if key == program_name %}{% if value|lookup:"requires" %}{% for name, path in value|lookup:"requires" %}<span class="artifact-r" markdown="1">[{{name}}]({{path}}) <img src="images/icons/{{artifacts|lookup:name|lookup:"type"}}.png" class="artifact-icon-mini" />{% if forloop.last %} </span>{% else %}</span> {% endif %}{% endfor %}{% else %}<span class="artifact-r" markdown="1">n/a</span>{% endif %}{% endif %}{% endfor %}
     </td>
 </tr>
 <tr>
     <td class="artifact-p-td">
-    <span class="artifact-emoji">🍕</span> {% for key, value in program_provides_requires.items %}{% if key == program_name %}{% for name, path in value|lookup:"provides" %}<span class="artifact-p" markdown="1">[{{name}}]({{path}}) <img src="images/icons/{{artifacts|lookup:name|lookup:"type"}}.png" class="artifact-icon-mini" />{% if forloop.last %} </span>{% else %}</span> {% endif %}{% endfor %}{% endif %}{% endfor %}
+    <span class="artifact-emoji">🍕</span>
+        {% for key, value in program_provides_requires.items %}{% if key == program_name %}{% if value|lookup:"provides" %}{% for name, path in value|lookup:"provides" %}<span class="artifact-p" markdown="1">[{{name}}]({{path}}) <img src="images/icons/{{artifacts|lookup:name|lookup:"type"}}.png" class="artifact-icon-mini" />{% if forloop.last %} </span>{% else %}</span> {% endif %}{% endfor %}{% else %}<span class="artifact-p" markdown="1">n/a</span>{% endif %}{% endif %}{% endfor %}
+    </td>
+</tr>
+<tr style="border:none;">
+    <td class="program-td">
+        <span class="artifact-emoji">🧠</span> {{ authors_html | safe }}
     </td>
 </tr>
 </tbody>
