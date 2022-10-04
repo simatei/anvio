@@ -1081,7 +1081,7 @@ def get_names_order_from_newick_tree(newick_tree, newick_format=1, reverse=False
     return list(reversed(names)) if reverse else names
 
 
-def get_vectors_from_TAB_delim_matrix(file_path, cols_to_return=None, rows_to_return=[], transpose=False):
+def get_vectors_from_TAB_delim_matrix(file_path, cols_to_return=None, rows_to_return=[], transpose=False, pad_with_zeros=False):
     filesnpaths.is_file_exists(file_path)
     filesnpaths.is_file_tab_delimited(file_path)
 
@@ -1117,7 +1117,11 @@ def get_vectors_from_TAB_delim_matrix(file_path, cols_to_return=None, rows_to_re
         if rows_to_return and row_name not in rows_to_return:
                 continue
         id_to_sample_dict[id_counter] = row_name
-        fields = line.strip().split('\t')[1:]
+        fields = line.strip('\n').split('\t')[1:]
+
+        # long story.
+        if pad_with_zeros:
+            fields = [0] + fields + [0]
 
         try:
             if fields_of_interest:
@@ -1304,24 +1308,31 @@ def check_R_packages_are_installed(required_package_dict):
             missing_packages.append(lib)
 
     if missing_packages:
-        raise ConfigError("The following R packages are required in order to run this, but seem to be missing or broken: '%(missing)s'. "
-                          "If you have installed anvi'o through conda, BEFORE ANYTHING ELSE we would suggest you to run the command "
-                          "Rscript -e \"update.packages(repos='https://cran.rstudio.com')\" in your terminal. This will try to update "
-                          "all R libraries on your conda environment and will likely solve this problem. If it doesn't work, then you "
-                          "will need to try a bit harder, so here are some pointers: if you are using conda, in an ideal world you"
-                          "should be able to install these packages by running the following commands: %(conda)s. But if this option "
-                          "doesn't seem to be working for you, then you can also try to install the problem libraries directly through R, "
-                          "for instance by typing in your terminal, Rscript -e 'install.packages(\"%(example)s\", "
-                          "repos=\"https://cran.rstudio.com\")' and see if it will address the installation issue. UNFORTUNATELY, in "
-                          "some cases you may continue to see this error despite the fact that you have these packages installed :/ It "
-                          "would most likely mean that some other issues interfere with their proper usage during run-time. If you have "
-                          "these packages installed but you continue seeing this error, please run in your terminal Rscript -e "
-                          "\"library(%(example)s)\" to see what is wrong with %(example)s on your system. Running this on your "
-                          "terminal will test whether the package is properly loading or not and the resulting error messages will likely "
-                          "be much more helpful solving the issue. Apologies for the frustration. R frustrates everyone." % \
-                                                                  {'missing': ', '.join(missing_packages),
-                                                                   'conda': ', '.join(['"%s"' % required_package_dict[i] for i in missing_packages]),
-                                                                   'example': missing_packages[0]})
+        if len(missing_packages) == 1 and 'qvalue' in missing_packages:
+            raise ConfigError("It seems you're struggling with the R package `qvalue`. It can be a pain to install. In our experience "
+                              "best way to install this package is to do it through Bioconductor directly. For that, please "
+                              "copy-paste this command as a single line into your terminal and run it: "
+                              "Rscript -e 'install.packages(\"BiocManager\", repos=\"https://cran.rstudio.com\"); BiocManager::install(\"qvalue\")'")
+        else:
+            raise ConfigError("The following R packages are required in order to run this, but seem to be missing or broken: '%(missing)s'. "
+                              "If you have installed anvi'o through conda, BEFORE ANYTHING ELSE we would suggest you to run the command "
+                              "Rscript -e \"update.packages(repos='https://cran.rstudio.com')\" in your terminal. This will try to update "
+                              "all R libraries on your conda environment and will likely solve this problem. If it doesn't work, then you "
+                              "will need to try a bit harder, so here are some pointers: if you are using conda, in an ideal world you"
+                              "should be able to install these packages by running the following commands: %(conda)s. But if this option "
+                              "doesn't seem to be working for you, then you can also try to install the problem libraries directly through R, "
+                              "for instance by typing in your terminal, Rscript -e 'install.packages(\"%(example)s\", "
+                              "repos=\"https://cran.rstudio.com\")' and see if it will address the installation issue. UNFORTUNATELY, in "
+                              "some cases you may continue to see this error despite the fact that you have these packages installed :/ It "
+                              "would most likely mean that some other issues interfere with their proper usage during run-time. If you have "
+                              "these packages installed but you continue seeing this error, please run in your terminal Rscript -e "
+                              "\"library(%(example)s)\" to see what is wrong with %(example)s on your system. Running this on your "
+                              "terminal will test whether the package is properly loading or not and the resulting error messages will likely "
+                              "be much more helpful solving the issue. If none of the solutions offered here worked for you, feel free to "
+                              "come to anvi'o Slack and ask around -- others may already have a solution for it already. Apologies for the "
+                              "frustration. R frustrates everyone." % {'missing': ', '.join(missing_packages),
+                                                                       'conda': ', '.join(['"%s"' % required_package_dict[i] for i in missing_packages]),
+                                                                       'example': missing_packages[0]})
     else:
         os.remove(log_file)
 
@@ -1483,7 +1494,7 @@ def get_gene_caller_ids_from_args(gene_caller_ids, delimiter=','):
             gene_caller_ids_set = set([g.strip() for g in gene_caller_ids.split(delimiter)])
 
     try:
-        gene_caller_ids_set = set([int(g) for g in gene_caller_ids_set])
+        gene_caller_ids_set = set([int(float(g)) for g in gene_caller_ids_set])
     except:
         g = gene_caller_ids_set.pop()
         raise ConfigError("The gene calls you provided do not look like gene callers anvi'o is used to working with :/ Here is "
@@ -1765,7 +1776,45 @@ def concatenate_files(dest_file, file_list, remove_concatenated_files=False):
     return dest_file
 
 
-def merge_stretches(stretches, min_distance_between_independent_stretches):
+def get_stretches_for_numbers_list(numbers_list, discard_singletons=False):
+    """Takes a array of numbers, and turns reports back stretches
+
+    For example, for a `numbers_list` that looks like this:
+
+        >>> [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17, 18, 99]
+
+    This function will return the following:
+
+        >>> [(2, 12), (15, 18), (99, 99)]
+
+    If the user chooses to `discard_singletons`, then for the same input list,
+    they will get the following:
+
+        >>> [(2, 12), (15, 18), (99, 99)]
+
+    The output of this function can be the input of `merge_stretches` function.
+    """
+
+    if not len(numbers_list):
+        return []
+
+    numbers_list = sorted(numbers_list)
+
+    stretches = []
+    groups = it.groupby(numbers_list, key=lambda item, c=it.count():item-next(c))
+
+    for k, g in groups:
+        stretch = list(g)
+
+        if discard_singletons and len(stretch) == 1:
+            continue
+
+        stretches.append((stretch[0], stretch[-1]), )
+
+    return stretches
+
+
+def merge_stretches(stretches, min_distance_between_independent_stretches=0):
     """A function to merge stretches of indices in an array.
 
     It takes an array, `stretches`, that looks like this:
@@ -1776,47 +1825,66 @@ def merge_stretches(stretches, min_distance_between_independent_stretches):
 
         >>> [(3, 9), (14, 27), (32, 42)]
 
+    If all you have is an array of numbers rather than stretches to be merbed, see
+    the function `get_stretches_for_numbers_list`.
     """
-    stretches_to_merge = []
 
-    # The following state machine determines which entries in a given array
-    # should be merged
-    CURRENT = 0
-    START, END = 0, 1
+    if not len(stretches):
+        return None
+
+    if not isinstance(stretches[0], tuple):
+        raise ConfigError("This function expect a list of tuples :/")
+
+    STRETCHES_FINAL = stretches
+    STRETCHES_CURRENT = stretches
+
     while 1:
-        if not len(stretches):
-            break
+        stretches_to_merge = []
 
-        NEXT = CURRENT + 1
-
-        if NEXT == len(stretches):
-            stretches_to_merge.append([stretches[CURRENT]])
-            break
-
+        CURRENT = 0
+        START, END = 0, 1
         while 1:
-            if NEXT > len(stretches):
+            if not len(STRETCHES_CURRENT):
                 break
 
-            if stretches[NEXT][START] - stretches[CURRENT][END] < min_distance_between_independent_stretches:
-                NEXT = NEXT + 1
+            NEXT = CURRENT + 1
 
-                if NEXT == len(stretches):
+            if NEXT == len(STRETCHES_CURRENT):
+                stretches_to_merge.append([STRETCHES_CURRENT[CURRENT]])
+                break
+
+            while 1:
+                if NEXT > len(STRETCHES_CURRENT):
                     break
-            else:
+
+                if STRETCHES_CURRENT[NEXT][START] - STRETCHES_CURRENT[CURRENT][END] < min_distance_between_independent_stretches:
+                    NEXT = NEXT + 1
+
+                    if NEXT == len(STRETCHES_CURRENT):
+                        break
+                else:
+                    break
+
+            if NEXT > len(STRETCHES_CURRENT):
                 break
+            elif NEXT - CURRENT == 1:
+                stretches_to_merge.append([STRETCHES_CURRENT[CURRENT]])
+                CURRENT += 1
+            else:
+                stretches_to_merge.append(STRETCHES_CURRENT[CURRENT:NEXT])
+                CURRENT = NEXT
 
-        if NEXT > len(stretches):
+        # here the array `stretches_to_merge` contains all the lists of
+        # stretches that need to be merged.
+        STRETCHES_MERGED = [(s[0][0], s[-1][1]) for s in stretches_to_merge]
+
+        if STRETCHES_FINAL == STRETCHES_MERGED:
             break
-        elif NEXT - CURRENT == 1:
-            stretches_to_merge.append([stretches[CURRENT]])
-            CURRENT += 1
         else:
-            stretches_to_merge.append(stretches[CURRENT:NEXT])
-            CURRENT = NEXT + 1
+            STRETCHES_FINAL = STRETCHES_MERGED
+            STRETCHES_CURRENT = STRETCHES_MERGED
 
-    # here the array `stretches_to_merge` contains all the lists of
-    # stretches that need to be merged.
-    return [(s[0][0], s[-1][1]) for s in stretches_to_merge]
+    return STRETCHES_FINAL
 
 
 def get_chunk(stream, separator, read_size=4096):
@@ -2692,25 +2760,21 @@ def get_bin_name_from_item_name(anvio_db_path, item_name, collection_name=None):
     return rows
 
 
-def get_contig_name_to_splits_dict(splits_basic_info_dict, contigs_basic_info_dict):
-    """
-    Returns a dict for contig name to split name conversion.
+def get_contig_name_to_splits_dict(contigs_db_path):
+    """Returns a dict for contig name to split name conversion"""
 
-    Here are the proper source of the input params:
+    is_contigs_db(contigs_db_path)
 
-        contigs_basic_info_dict = database.get_table_as_dict(t.contigs_info_table_name, string_the_key = True)
-        splits_basic_info_dict  = database.get_table_as_dict(t.splits_info_table_name)
-    """
-    contig_name_to_splits_dict = {}
+    contigs_db = db.DB(contigs_db_path, get_required_version_for_db(contigs_db_path))
 
-    for split_name in splits_basic_info_dict:
-        parent = splits_basic_info_dict[split_name]['parent']
-        if parent in contig_name_to_splits_dict:
-            contig_name_to_splits_dict[parent].append(split_name)
-        else:
-            contig_name_to_splits_dict[parent] = [split_name]
+    contig_name_to_split_names_dict = {}
+    for split_name, contig_name in contigs_db.get_some_columns_from_table(t.splits_info_table_name, "split, parent"):
+        if contig_name not in contig_name_to_split_names_dict:
+            contig_name_to_split_names_dict[contig_name] = set([])
 
-    return contig_name_to_splits_dict
+        contig_name_to_split_names_dict[contig_name].add(split_name)
+
+    return contig_name_to_split_names_dict
 
 
 def check_sample_id(sample_id):
@@ -3246,6 +3310,9 @@ def get_bams_and_profiles_txt_as_data(file_path):
     """bams-and-profiles.txt is an anvi'o artifact with four columns.
 
     This function will sanity check one, process it, and return data.
+
+    Updates to this function may require changes in the artifact description at
+    anvio/docs/artifacts/bams-and-profiles-txt.md
     """
 
     COLUMN_DATA = lambda x: get_column_data_from_TAB_delim_file(file_path, [columns_found.index(x)])[columns_found.index(x)][1:]
@@ -3259,7 +3326,8 @@ def get_bams_and_profiles_txt_as_data(file_path):
     columns_found = get_columns_of_TAB_delim_file(file_path, include_first_column=True)
 
     if not set(expected_columns).issubset(set(columns_found)):
-        raise ConfigError(f"A bams and profiles txt file is supposed to have at least the columns {', '.join(expected_columns)}.")
+        raise ConfigError(f"A bams and profiles txt file is supposed to have at least the following "
+                          f"{len(expected_columns)} columns: \"{', '.join(expected_columns)}\".")
 
     names = COLUMN_DATA('name')
     if len(set(names)) != len(names):
@@ -3287,6 +3355,20 @@ def get_bams_and_profiles_txt_as_data(file_path):
         filesnpaths.is_file_bam_file(profiles_and_bams[sample_name]['bam_file_path'])
         is_profile_db_and_contigs_db_compatible(profiles_and_bams[sample_name]['profile_db_path'], contigs_db_path)
 
+    # this file can optionally contain `r1` and `r2` for short reads
+    for raw_reads in ['r1', 'r2']:
+        if raw_reads in columns_found:
+            file_paths = COLUMN_DATA(raw_reads)
+            if '' in file_paths:
+                raise ConfigError("If you are using r1/r2 columns in your `bams-and-profiles-txt` file, then you "
+                                  "must have a valid file path for every single sample. In your current file there "
+                                  "are some blank ones. Sorry.")
+            missing_files = [f for f in file_paths if not os.path.exists(f)]
+            if len(missing_files):
+                raise ConfigError(f"Anvi'o could not find some of the {raw_reads.upper()} files listed in your "
+                                  f"`bams-and-profiles-txt` at {file_path} where they were supposed to be: "
+                                  f"{missing_files}.")
+
     return contigs_db_path, profiles_and_bams
 
 
@@ -3295,10 +3377,17 @@ def get_samples_txt_file_as_dict(file_path, run=run, progress=progress):
 
     filesnpaths.is_file_tab_delimited(file_path)
 
-    expected_columns = ['sample', 'r1', 'r2']
+    columns_found = get_columns_of_TAB_delim_file(file_path, include_first_column=True)
+
+    if columns_found[0] == 'sample':
+        expected_columns = ['sample', 'r1', 'r2']
+    elif columns_found[0] == 'name':
+        expected_columns = ['name', 'r1', 'r2']
+    else:
+        raise ConfigError("The first column of any samples-txt must be either `sample` or `name` :/")
+
     possible_columns = expected_columns + ['group']
 
-    columns_found = get_columns_of_TAB_delim_file(file_path, include_first_column=True)
     extra_columns = set(columns_found).difference(set(possible_columns))
 
     if not set(expected_columns).issubset(set(columns_found)):
@@ -3306,9 +3395,10 @@ def get_samples_txt_file_as_dict(file_path, run=run, progress=progress):
 
     if len(extra_columns):
         run.warning(f"Your samples txt file contains {pluralize('extra column', len(extra_columns))}: "
-                    f"{', '.join(extra_columns)}. It is not a deal breaker, so anvi'o will continue with "
-                    f"business, but we wanted you to be aware of the fact that your input file does not "
-                    f"fully match anvi'o expectations from this file type.")
+                    f"{', '.join(extra_columns)} compared to what is expected of a `samples-txt` file, "
+                    f"which is absolutely fine. You're reading this message becasue anvi'o wanted to "
+                    f"make sure you know that it knows that it is the case. Classic anvi'o virtue "
+                    f"signaling.", lc="yellow")
 
     samples_txt = get_TAB_delimited_file_as_dictionary(file_path)
 
@@ -3366,7 +3456,7 @@ def get_primers_txt_file_as_dict(file_path, run=run, progress=progress):
     return primers_txt
 
 
-def get_groups_txt_file_as_dict(file_path, run=run, progress=progress):
+def get_groups_txt_file_as_dict(file_path, run=run, progress=progress, include_missing_samples_is_true=False):
     """Groups-txt is an anvi'o artifact associating items with groups. This function extracts this file into a set of dictionaries.
 
     Note that it only extracts the first column of the file (which will contain the 'item' or 'sample' information and can have any
@@ -3378,6 +3468,10 @@ def get_groups_txt_file_as_dict(file_path, run=run, progress=progress):
         Dictionary in which keys are items and values are groups
     group_to_item_dict : dict
         Dictionary in which keys are groups and values are lists of items in that group
+    include_missing_samples_is_true : Boolean
+        set this to True if samples not in this file will be included in the downstream analysis as
+        an 'UNGROUPED' group, just to let this function know that it should not crash if less
+        than 2 group names are in the groups txt file.
     """
 
     filesnpaths.is_file_tab_delimited(file_path)
@@ -3385,10 +3479,10 @@ def get_groups_txt_file_as_dict(file_path, run=run, progress=progress):
     columns_found = get_columns_of_TAB_delim_file(file_path, include_first_column=True)
 
     if 'group' not in columns_found:
-        raise ConfigError("A groups-txt file should have a single column that is called `group`.")
+        raise ConfigError("A groups-txt file should have a column that is called `group`.")
 
     if len(columns_found) < 2:
-        raise ConfigError("A groups-txt file should have at least two columns - one for item names, and one for groups names.")
+        raise ConfigError("A groups-txt file should have at least two columns - one for item names, and one for group names.")
 
     item_column = columns_found[0]
     if item_column == 'group':
@@ -3412,8 +3506,15 @@ def get_groups_txt_file_as_dict(file_path, run=run, progress=progress):
             group_to_item_dict[group_name] = []
         group_to_item_dict[group_name].append(item)
 
-    if len(group_to_item_dict.keys()) < 2:
-        raise ConfigError("We notice that there is only one group in your groups-txt file. In the current applications that require "
+    num_groups = len(group_to_item_dict.keys())
+    if num_groups < 2:
+        if include_missing_samples_is_true and num_groups == 1:
+            run.warning("There is only one group in your groups-txt file, but we have been told that samples not in this file "
+                             "will be included in a group called 'UNGROUPED', so that means you have 2 groups in total. Everything is "
+                             "fine, as far as we know, but if you look at this and think 'Wait, this is very much NOT fine', well, then "
+                             "the power is in your hands to fix it.")
+        else:
+            raise ConfigError("We notice that there is only one group in your groups-txt file. In the current applications that require "
                           "a groups-txt, we expect to have at least two groups, so we think this is an error. If the context you are "
                           "working in should allow for only one group in this file, please feel free to let us know.")
 
@@ -3747,7 +3848,7 @@ def get_HMM_sources_dictionary(source_dirs=[]):
                        and len(w) >= 3 \
                        and w[0] not in '_0123456789'
 
-    R = lambda f: open(os.path.join(source, f), 'rU').readlines()[0].strip()
+    R = lambda f: open(os.path.join(source, f), 'r').readlines()[0].strip()
     for source in source_dirs:
         if source.endswith('/'):
             source = source[:-1]
@@ -3763,7 +3864,7 @@ def get_HMM_sources_dictionary(source_dirs=[]):
         if missing_files:
             raise ConfigError(f"The HMM source '{os.path.basename(source)}' makes anvi'o unhappy. Each HMM source directory "
                               f"must contain a specific set of {len(expected_files)} files, and nothing more. See this URL "
-                              f"for detailes: http://merenlab.org/software/anvio/help/artifacts/hmm-source/")
+                              f"for details: https://anvio.org/help/{anvio.anvio_version_for_help_docs}/artifacts/hmm-source/")
 
         empty_files = [f for f in expected_files if os.stat(os.path.join(source, f)).st_size == 0]
         if empty_files:
@@ -4080,6 +4181,17 @@ def is_profile_db_merged(profile_db_path):
 
 
 def is_profile_db_and_contigs_db_compatible(profile_db_path, contigs_db_path):
+    # let's make sure we did get some paths
+    if not profile_db_path or not contigs_db_path:
+        if not profile_db_path and not contigs_db_path:
+            missing = 'any paths for profile-db or contigs-db'
+        else:
+            missing = 'a profile-db path' if not profile_db_path else 'a contigs-db path'
+
+        raise ConfigError(f"A function in anvi'o was about to see if the profile-db and the contigs-db someone "
+                          f"wanted to work with were compatible with one another, but it was called without "
+                          f"{missing} :/")
+
     pdb = dbi(profile_db_path)
     cdb = dbi(contigs_db_path)
 
@@ -4138,6 +4250,11 @@ def get_yaml_as_dict(file_path):
 
 def download_file(url, output_file_path, check_certificate=True, progress=progress, run=run):
     filesnpaths.is_output_file_writable(output_file_path)
+
+    if anvio.DEBUG:
+        run.warning(None, header="DOWNLOADING FILE", overwrite_verbose=True, nl_before=1)
+        run.info('Source URL', url, overwrite_verbose=True)
+        run.info('Output path', output_file_path, overwrite_verbose=True, nl_after=1)
 
     try:
         if check_certificate:

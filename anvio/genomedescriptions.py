@@ -57,6 +57,7 @@ class GenomeDescriptions(object):
         self.just_do_it = A('just_do_it')
         self.functions_are_available = False
         self.function_annotation_sources = set([])
+        self.function_annotation_sources_some_genomes_miss = set([])
 
         self.input_file_for_internal_genomes = A('internal_genomes')
         self.input_file_for_external_genomes = A('external_genomes')
@@ -308,6 +309,7 @@ class GenomeDescriptions(object):
             # init all the bulky stuff, we still can give them the contents of the meta tables.
             self.progress.new('Initializing meta information for genomes', progress_total_items=len(self.genomes))
             self.progress.update('...')
+            
             for genome_name in self.genomes:
                 self.progress.update(f"Working on '{genome_name}' ...", increment=True)
                 g = self.genomes[genome_name]
@@ -428,7 +430,7 @@ class GenomeDescriptions(object):
                 else:
                     self.function_annotation_sources = self.function_annotation_sources.intersection(sources)
 
-            function_annotation_sources_some_genomes_miss = all_function_annotation_sources_observed.difference(self.function_annotation_sources)
+            self.function_annotation_sources_some_genomes_miss = all_function_annotation_sources_observed.difference(self.function_annotation_sources)
 
             if not len(self.function_annotation_sources):
                 # none of the functions are common
@@ -442,14 +444,14 @@ class GenomeDescriptions(object):
 
                 # good. here we know some functions are available, but let's get some further understanding, and report it to the user, you know,
                 # because we're nice:
-                if len(function_annotation_sources_some_genomes_miss):
+                if len(self.function_annotation_sources_some_genomes_miss):
                     # some functions were missing from some genomes
                     self.run.warning("Anvi'o has good news and bad news for you (very balanced, as usual). The good news is that there are some "
                                      "functional annotation sources that are common to all of your genomes, and they will be used whenever "
                                      "it will be appropriate. Here they are: '%s'. The bad news is you had more function annotation sources, "
                                      "but they were not common to all genomes. Here they are so you can say your goodbyes to them (because "
                                      "they will not be used): '%s'" % \
-                                            (', '.join(self.function_annotation_sources), ', '.join(function_annotation_sources_some_genomes_miss)))
+                                            (', '.join(self.function_annotation_sources), ', '.join(self.function_annotation_sources_some_genomes_miss)))
                 else:
                     # every function ever observed is common to all genomes.
                     self.run.warning("Good news! Anvi'o found all these functions that are common to all of your genomes and will use them for "
@@ -604,6 +606,10 @@ class GenomeDescriptions(object):
             self.progress.end()
             raise ConfigError('Genes must have been called during the generation of contigs database for this workflow to work. However,\
                                 these external genomes do not have gene calls: %s' % (', '.join(genomes_missing_gene_calls)))
+
+        # make sure genome names are not funny (since they are going to end up being db variables soon)
+        self.progress.update("Checking genome names ..")
+        [utils.is_this_name_OK_for_database('genome name "%s"' % genome_name, genome_name) for genome_name in self.genomes]
 
         if not self.full_init:
             # if this is not full init, stop the sanity check here.
@@ -1361,6 +1367,34 @@ class AggregateFunctions:
                                                                                       progress=self.progress)
 
 
+    def report_functions_across_genomes(self, output_file_prefix, quiet=False):
+        """Reports text files for functions across genomes data"""
+
+        output_file_path_for_frequency_view = f"{os.path.abspath(output_file_prefix)}-FREQUENCY.txt"
+        output_file_path_for_presence_absence_view = f"{os.path.abspath(output_file_prefix)}-PRESENCE-ABSENCE.txt"
+
+        filesnpaths.is_output_file_writable(output_file_path_for_frequency_view)
+        filesnpaths.is_output_file_writable(output_file_path_for_presence_absence_view)
+
+        with open(output_file_path_for_frequency_view, 'w') as frequency_output, open(output_file_path_for_presence_absence_view, 'w') as presence_absence_output:
+            layer_names = sorted(list(self.layer_names_considered))
+            frequency_output.write('\t'.join(['key'] + layer_names + [self.function_annotation_source]) + '\n')
+            presence_absence_output.write('\t'.join(['key'] + layer_names + [self.function_annotation_source]) + '\n')
+
+            for key in self.functions_across_layers_frequency:
+                function = self.hash_to_function_dict[key][self.function_annotation_source]
+
+                frequency_data = [f"{self.functions_across_layers_frequency[key][l] if l in self.functions_across_layers_frequency[key] else 0}" for l in layer_names]
+                frequency_output.write('\t'.join([key] + frequency_data + [function]) + '\n')
+
+                presence_absence_data = [f"{self.functions_across_layers_presence_absence[key][l] if l in self.functions_across_layers_presence_absence[key] else 0}" for l in layer_names]
+                presence_absence_output.write('\t'.join([key] + presence_absence_data + [function]) + '\n')
+
+        if not quiet:
+            self.run.info('Functions across genomes (frequency)', output_file_path_for_frequency_view)
+            self.run.info('Functions across genomes (presence/absence)', output_file_path_for_presence_absence_view)
+
+
     def report_functions_per_group_stats(self, output_file_path, quiet=False):
         """A function to summarize functional occurrence for groups of genomes.
 
@@ -1380,6 +1414,10 @@ class AggregateFunctions:
         group_counts = dict([(g, len(self.layer_groups[g])) for g in group_names])
 
         d = {}
+        num_skipped = 0 # keep track of how many functions we skip reporting on
+
+        key_hash_represents = "accession" if self.aggregate_based_on_accession else "function"
+        self.run.info(f"Number of {self.function_annotation_source} {key_hash_represents}s found across {len(group_names)} groups", len(self.functions_across_groups_presence_absence.keys()))
 
         for key_hash in self.functions_across_groups_presence_absence:
             # learn which groups are associated with this function
@@ -1387,6 +1425,7 @@ class AggregateFunctions:
 
             # if the function is associated with all groups, simply skip that entry
             if len(associated_groups) == num_groups:
+                num_skipped += 1
                 continue
 
             function = self.hash_to_function_dict[key_hash][self.function_annotation_source]
@@ -1403,9 +1442,17 @@ class AggregateFunctions:
                 else:
                     d[key_hash][f"p_{group_name}"] = 0
 
+        self.run.info(f"Number of {self.function_annotation_source} {key_hash_represents}s associated with all groups and SKIPPED", num_skipped)
+        self.run.info(f"Number of {self.function_annotation_source} {key_hash_represents}s in final occurrence table", len(d))
+
         if not len(d):
             raise ConfigError("Something weird is happening here :( It seems every single function across your genomes "
                               "is associated with all groups you have defined. There is nothing much anvi'o can work with "
+                              "here. If you think this is a mistake, please let us know.")
+
+        if len(d) < 2:
+            raise ConfigError("Oh, dear. It seems only one function is differentially present across the genome "
+                              "groups you have defined. There is nothing much anvi'o can work with "
                               "here. If you think this is a mistake, please let us know.")
 
         static_column_names = ['key', 'function', 'accession', 'associated_groups']

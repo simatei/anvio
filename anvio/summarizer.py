@@ -569,7 +569,8 @@ class PanSummarizer(PanSuperclass, SummarizerSuperClass):
                         ('Minbit parameter', self.p_meta['minbit']),
                         ('Gene cluster min occurrence parameter', pretty(int(self.p_meta['gene_cluster_min_occurrence']))),
                         ('MCL inflation parameter', self.p_meta['mcl_inflation']),
-                        ('NCBI blastp or DIAMOND?', 'NCBI blastp' if self.p_meta['use_ncbi_blast'] else ('DIAMOND (and it was %s)' % ('sensitive' if self.p_meta['diamond_sensitive'] else 'not sensitive'))),
+                        ('NCBI blastp or DIAMOND?', 'NCBI blastp' if self.p_meta['use_ncbi_blast'] else ('DIAMOND')),
+                        ('Additional parameters for sequence search', self.p_meta['additional_params_for_seq_search']),
                         ('Number of genomes used', pretty(int(self.p_meta['num_genomes']))),
                         ('Items aditional data keys', '--' if not self.items_additional_data_keys else ', '.join(self.items_additional_data_keys))],
 
@@ -784,6 +785,8 @@ class ProfileSummarizer(DatabasesMetaclass, SummarizerSuperClass):
         # I am not sure whether this is the best place to do this,
         T = lambda x: 'True' if x else 'False'
 
+        J = lambda x: x in self.p_meta and self.p_meta[x] != None
+
         self.summary['basics_pretty'] = {'profile': [
                                                      ('Created on', self.p_meta['creation_date']),
                                                      ('Version', self.p_meta['version']),
@@ -797,7 +800,7 @@ class ProfileSummarizer(DatabasesMetaclass, SummarizerSuperClass):
                                                      ('SCVs profiled', T(self.p_meta['SCVs_profiled'])),
                                                      ('IN/DELs profiled', T(self.p_meta['INDELs_profiled'])),
                                                      ('Report variability full', T(self.p_meta['report_variability_full'])),
-                                                     ('Min coverage for variability', humanize_n(int(self.p_meta['min_coverage_for_variability']))),
+                                                     ('Min coverage for variability', humanize_n(int(self.p_meta['min_coverage_for_variability'])) if J('min_coverage_for_variability') else 'NA'),
                                                     ],
                                          'contigs': [
                                                         ('Project name', self.a_meta['project_name']),

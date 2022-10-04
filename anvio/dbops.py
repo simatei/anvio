@@ -14,9 +14,16 @@ import numpy
 import random
 import argparse
 import textwrap
-import multiprocessing
 import itertools
 import scipy.signal
+
+# multiprocess is a fork of multiprocessing that uses the dill serializer instead of pickle
+# using the multiprocessing module directly results in a pickling error in Python 3.10 which
+# goes like this:
+#
+#   >>> AttributeError: Can't pickle local object 'SOMEFUNCTION.<locals>.<lambda>' multiprocessing
+#
+import multiprocess as multiprocessing
 
 from io import StringIO
 from collections import Counter
@@ -273,10 +280,10 @@ class ContigsSuperclass(object):
         if len(gene_caller_ids_of_interest):
             if len(split_names_of_interest):
                 too_many_args = True
-                opt1, opt2 = 'gener caller ids of interest', 'split names of interest'
+                opt1, opt2 = 'gene caller ids of interest', 'split names of interest'
             elif len(contig_names_of_interest):
                 too_many_args = True
-                opt1, opt2 = 'gener caller ids of interest', 'contig names of interest'
+                opt1, opt2 = 'gene caller ids of interest', 'contig names of interest'
         elif len(split_names_of_interest):
             if len(contig_names_of_interest):
                 too_many_args = True
@@ -302,7 +309,7 @@ class ContigsSuperclass(object):
 
         if subset_provided and not len(contig_names_of_interest):
             raise ConfigError("Anvi'o was trying to identify the contig names of interest in `init_contig_sequences` "
-                              "and then after a few steps there was no contig names of interest at all :( Something "
+                              "and then after a few steps there were no contig names of interest at all :( Something "
                               "fishy happened, and code is Jon Snow.")
 
         self.progress.new('Loading contig sequences')
@@ -402,7 +409,7 @@ class ContigsSuperclass(object):
 
             for entry_id in self.split_name_to_genes_in_splits_entry_ids[split_name]:
                 gene_callers_id = self.genes_in_splits[entry_id]['gene_callers_id']
-                if self.gene_function_calls_dict[gene_callers_id][source]:
+                if gene_callers_id in self.gene_function_calls_dict and self.gene_function_calls_dict[gene_callers_id][source]:
                     gene_function = self.gene_function_calls_dict[gene_callers_id][source][1].split('!!!')[0]
                     frequency_of_categories[gene_function] += 1
 
@@ -1683,9 +1690,12 @@ class PanSuperclass(object):
         self.progress.end()
         output_file.close()
 
-        self.run.info('Sequence type', 'DNA' if report_DNA_sequences else 'Amino acid', mc='green')
+        if len(gene_clusters_dict) == 1:
+            gene_cluster_name = list(gene_clusters_dict.keys())[0]
+            self.run.info('Gene cluster name', gene_cluster_name)
+        self.run.info('Sequence type', 'DNA' if report_DNA_sequences else 'Amino acid')
         self.run.info('Num sequences reported', sequence_counter)
-        self.run.info('Output FASTA file', output_file_path, mc='green')
+        self.run.info('Output FASTA file', output_file_path, mc='green', nl_after=1)
 
 
     def write_sequences_in_gene_clusters_for_phylogenomics(self, gene_clusters_dict=None, skip_alignments=False, \
@@ -2980,6 +2990,9 @@ class ProfileSuperclass(object):
                        'bin_name': self.bin_names[0],
                        'splits_hash': splits_hash}
 
+        # make sure the GENES directory exists.
+        filesnpaths.gen_output_directory(os.path.dirname(self.genes_db_path), progress=self.progress, run=self.run, delete_if_exists=False, dont_warn=False)
+
         # generate a blank genes database here:
         GenesDatabase(self.genes_db_path).create(meta_values=meta_values)
 
@@ -3600,12 +3613,12 @@ class ProfileSuperclass(object):
         views_table = profile_db.db.get_table_as_dict(t.views_table_name)
 
         # if SNVs are not profiled, we should not have a view for `variability`. See the issue #1845.
-        # FIXME for future generations: if SNVs are skipped, we should even have an entry in the views
-        # table for `variability` :/ but fixing that would require a migration script for profile dbs,
-        # and the person who is implementing this workaround is simply being lazy --do better, and
-        # address this the right way:
+        # At this point we could remove this comment and the next three lines of code since the variability
+        # will never be in `views_table` if SNVs were not profiled, but I'm not deleting it anyway because
+        # I guess I'm slowly becoming a code hoarder :(
         if not self.p_meta['SNVs_profiled']:
-            views_table.pop('variability')
+            if 'variability' in views_table:
+                views_table.pop('variability')
 
         self.progress.new('Loading views%s' % (' for %d items' % len(split_names_of_interest) if split_names_of_interest else ''))
         for view in views_table:
@@ -3846,7 +3859,7 @@ class PanDatabase:
 
         self.meta = dbi(self.db_path, expecting=self.db_type).get_self_table()
 
-        for key in ['num_genomes', 'gene_cluster_min_occurrence', 'use_ncbi_blast', 'diamond_sensitive', 'exclude_partial_gene_calls', \
+        for key in ['num_genomes', 'gene_cluster_min_occurrence', 'use_ncbi_blast', 'exclude_partial_gene_calls', \
                     'num_gene_clusters', 'num_genes_in_gene_clusters', 'gene_alignments_computed', 'items_ordered']:
             try:
                 self.meta[key] = int(self.meta[key])
@@ -4495,10 +4508,29 @@ class ContigsDatabase:
                     nt_position_info_list[nt_position] = 8
                 continue
 
-            # if the gene stop is identical to the contig length,
-            # just move on:
-            if stop == contig_length:
-                continue
+            # if the gene stop is identical to the contig length, we have to carefully assess
+            # this situation. if we simply say,
+            #
+            #   >>> if stop == contig_length:
+            #   >>>     continue
+            #
+            # then contigs that are solely composed of genes (i.e., gene = contig) ends up being
+            # treated as intergenic regions. but if we skip this step, or say something like
+            # this,
+            #
+            #   >>> if stop == contig_length + 1:
+            #   >>>     continue
+            #
+            # then anvi'o explodes and dies a fiery death as explained at,
+            #
+            #    https://github.com/merenlab/anvio/issues/1943
+            #
+            # SO MUCH HISTORY HERE, BUT WE PAY OUR RISPEKS TO THOSE WHO SHARE REPRODUCIBLE TEST CASES.
+            if stop == contig_length: # checking fo #1661
+                if stop - start == contig_length: # realizing that it is #1943
+                    pass # thanking the gene and sending it along.
+                else: # finding out that it actually is #1661
+                    continue # NEXT
 
             if gene_call['direction'] == 'f':
                 for nt_position in range(start, stop, 3):
@@ -4740,14 +4772,12 @@ class AA_counts(ContigsSuperclass):
 ####################################################################################################
 
 def is_db_ok_to_create(db_path, db_type):
-    if os.path.exists(db_path):
-        raise ConfigError("Anvi'o will not overwrite an existing %s database. Please choose a different name "
-                           "or remove the existing database ('%s') first." % (db_type, db_path))
-
     if not db_path.lower().endswith('.db'):
         raise ConfigError("Please make sure the file name for your new %s db has a '.db' extension. Anvi'o developers "
                            "apologize for imposing their views on how anvi'o databases should be named, and are "
                            "humbled by your cooperation." % db_type)
+
+    filesnpaths.is_output_file_writable(db_path, ok_if_exists=False)
 
 
 def get_auxiliary_data_path_for_profile_db(profile_db_path):
@@ -4939,6 +4969,16 @@ def get_item_orders_from_db(anvio_db_path):
     utils.is_pan_or_profile_db(anvio_db_path, genes_db_is_also_accepted=True)
 
     if not anvio_db.meta['items_ordered']:
+        return ([], {})
+
+    if not anvio_db.meta['available_item_orders']:
+        # this means the database thinks that the items are ordered, but in fact
+        # there are no item orders anwyhere to be found. this means that the
+        # clustering failed somehow, and we're dealing with a database that is not
+        # quite accurate. but since we can't fix the problem that led the database
+        # to find itself in this state, we can do the next best thing and avoid
+        # going any further and return an empty set as if items are NOT ordered
+        # (special thanks to Rose Kantor for helping us to diagnose this):
         return ([], {})
 
     available_item_orders = sorted([s.strip() for s in anvio_db.meta['available_item_orders'].split(',')])
