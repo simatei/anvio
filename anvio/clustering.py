@@ -1,14 +1,15 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 """Clustering operations and helper functions"""
 
 import numpy as np
 import pandas as pd
 
+from itertools import combinations
+
 from sklearn import manifold
 from sklearn import preprocessing
 from scipy.cluster import hierarchy
 from scipy.spatial import distance as scipy_distance
+from scipy.spatial.distance import pdist, squareform
 
 import anvio
 import anvio.utils as utils
@@ -21,17 +22,15 @@ with terminal.SuppressAllOutput():
     from ete3 import Tree
 
 
-distance_metrics = ['euclidean', 'cityblock', 'sqeuclidean', 'cosine', 'correlation', 'hamming',\
-                    'hamming', 'jaccard', 'chebyshev', 'canberra', 'braycurtis', 'yule', 'matching',\
-                    'dice', 'kulsinski', 'rogerstanimoto', 'russellrao', 'braycurtis', 'yule',\
-                    'matching', 'dice', 'kulsinski', 'rogerstanimoto', 'russellrao', 'sokalmichener',\
+distance_metrics = ['euclidean', 'cityblock', 'sqeuclidean', 'cosine', 'correlation', 'hamming',
+                    'jaccard', 'chebyshev', 'canberra', 'braycurtis', 'yule', 'matching',
+                    'dice', 'kulsinski', 'rogerstanimoto', 'russellrao', 'sokalmichener',
                     'sokalsneath', 'minkowski']
 
 linkage_methods = ['single', 'complete', 'average', 'weighted', 'centroid', 'median', 'ward']
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -103,6 +102,23 @@ def get_newick_tree_data_for_dict(d, transpose=False, linkage=constants.linkage_
     return newick
 
 
+def get_newick(node, parent_dist, leaf_names, newick=''):
+    """
+    Modified from the solution at https://stackoverflow.com/questions/28222179/save-dendrogram-to-newick-format
+    """
+    if node.is_leaf():
+        return "%s:%.2f%s" % (leaf_names[node.id], parent_dist - node.dist, newick)
+    else:
+        if len(newick) > 0:
+            newick = "):%.2f%s" % (parent_dist - node.dist, newick)
+        else:
+            newick = ");"
+        newick = get_newick(node.get_left(), node.dist, leaf_names, newick=newick)
+        newick = get_newick(node.get_right(), node.dist, leaf_names, newick=",%s" % (newick))
+        newick = "(%s" % (newick)
+        return newick
+
+
 def get_vectors_for_vectors_with_missing_data(vectors):
     """Get a distance matrix for vectors with missing data.
 
@@ -147,12 +163,15 @@ def get_newick_from_matrix(vectors, distance, linkage, norm, id_to_sample_dict, 
 
 def create_newick_file_from_matrix_file(observation_matrix_path, output_file_path, linkage=constants.linkage_method_default,
                          distance=constants.distance_metric_default, norm='l1', progress=progress, transpose=False,
-                         items_order_file_path=None, pad_with_zeros=False):
+                         items_order_file_path=None, pad_with_zeros=False, distance_matrix_output_path=None):
     is_distance_and_linkage_compatible(distance, linkage)
     filesnpaths.is_file_exists(observation_matrix_path)
     filesnpaths.is_file_tab_delimited(observation_matrix_path)
-
     filesnpaths.is_output_file_writable(output_file_path)
+
+    if distance_matrix_output_path:
+        filesnpaths.is_output_file_writable(distance_matrix_output_path)
+
     if items_order_file_path:
         filesnpaths.is_output_file_writable(items_order_file_path)
 
@@ -161,6 +180,12 @@ def create_newick_file_from_matrix_file(observation_matrix_path, output_file_pat
     vectors = np.array(vectors)
 
     newick = get_newick_from_matrix(vectors, distance, linkage, norm, id_to_sample_dict)
+
+    if distance_matrix_output_path:
+        # the user has requested a distance matrix calculated from the
+        # same data that yields the newick tree to also be reported.
+        distance_matrix = get_distance_matrix(vectors, distance=distance)
+        report_distance_matrix(distance_matrix, id_to_sample_dict, distance_matrix_output_path)
 
     if output_file_path:
         open(output_file_path, 'w').write(newick.strip() + '\n')
@@ -201,6 +226,28 @@ def get_normalized_vectors(vectors, norm='l1', progress=progress, pad_zeros=True
         vectors += 0.0000001
     normalizer = preprocessing.Normalizer(norm=norm)
     return normalizer.fit_transform(vectors)
+
+
+def report_distance_matrix(distance_matrix, id_to_sample_dict, distance_matrix_output_path):
+    with open(distance_matrix_output_path, 'w') as output:
+        line = ['items'] + [id_to_sample_dict[i] for i in range(0, len(distance_matrix))]
+        output.write('\t'.join(line) + '\n')
+        for i in range(0, len(distance_matrix)):
+            line = [id_to_sample_dict[i]] + [str(v) for v in distance_matrix[i].tolist()]
+            output.write('\t'.join(line) + '\n')
+
+    run.info('Distance matrix', distance_matrix_output_path)
+
+
+def get_distance_matrix(vectors, distance=constants.distance_metric_default, progress=progress):
+    progress.update("Calculating the distance marix")
+
+    distances = pdist(vectors, metric=distance)
+    matrix = squareform(distances)
+
+    progress.clear()
+
+    return matrix
 
 
 def get_clustering_as_tree(vectors, linkage=constants.linkage_method_default, distance=constants.distance_metric_default, progress=progress):
@@ -282,26 +329,15 @@ def get_tree_object_in_newick(tree, id_to_sample_dict=None):
     return new_tree.write(format=2)
 
 
-def order_contigs_simple(config, distance=None, linkage=None, progress=progress, run=run, debug=False):
-    """An anvi'o clustering config comes in, a (clustering_id, newick) tuple goes out.
+def scale_and_combine_matrices(config, progress=progress, run=run, debug=False):
+    """Scale individual matrices and combine them into a single merged matrix.
 
-       By default the `linkage` and `distance` is set to the system defaults, constants.linkage_method_default
-       and constants.distance_metric_default. If the `config` has either of them defined, the system defaults
-       are overwritten with the preference in the config file. If the function gets `linkage` or `distance` as
-       parameter, they overwrite both system defaults and config preferences.
+       This function populates `config.combined_vectors` and `config.combined_id_to_sample`
+       so that the merged matrix can be used for clustering or exported independently.
     """
 
     if not config.matrices_dict[config.matrices[0]]['ratio']:
         config = set_null_ratios_for_matrices(config)
-
-    distance = distance if distance else (config.distance or constants.distance_metric_default)
-    linkage = linkage if linkage else (config.linkage or constants.linkage_method_default)
-    clustering_id = ':'.join([config.name, distance, linkage])
-
-    if len(config.master_rows) == 1:
-        # there is a single item to cluster. which means there is nothing to cluster really.
-        # return that single item in a newick format:
-        return (clustering_id, '(%s);' % config.master_rows[0])
 
     if debug or anvio.DEBUG:
         run.info_single('Peak at the first 5 items in the first 5 rows in matrices:', mc='green', nl_before=2)
@@ -332,6 +368,30 @@ def order_contigs_simple(config, distance=None, linkage=None, progress=progress,
         combined_scaled_vectors_for_row = [m['scaled_vectors'][m['sample_to_id'][row]] for m in list(config.matrices_dict.values())]
         config.combined_vectors.append(np.concatenate(combined_scaled_vectors_for_row))
 
+    progress.end()
+
+
+def order_contigs_simple(config, distance=None, linkage=None, progress=progress, run=run, debug=False):
+    """An anvi'o clustering config comes in, a (clustering_id, newick) tuple goes out.
+
+       By default the `linkage` and `distance` is set to the system defaults, constants.linkage_method_default
+       and constants.distance_metric_default. If the `config` has either of them defined, the system defaults
+       are overwritten with the preference in the config file. If the function gets `linkage` or `distance` as
+       parameter, they overwrite both system defaults and config preferences.
+    """
+
+    distance = distance if distance else (config.distance or constants.distance_metric_default)
+    linkage = linkage if linkage else (config.linkage or constants.linkage_method_default)
+    clustering_id = ':'.join([config.name, distance, linkage])
+
+    if len(config.master_rows) == 1:
+        # there is a single item to cluster. which means there is nothing to cluster really.
+        # return that single item in a newick format:
+        return (clustering_id, '(%s);' % config.master_rows[0])
+
+    scale_and_combine_matrices(config, progress=progress, run=run, debug=debug)
+
+    progress.new('Clustering')
     progress.update('Clustering ...')
 
     tree = get_clustering_as_tree(config.combined_vectors, linkage, distance, progress=progress)
@@ -423,3 +483,26 @@ def order_contigs_experimental(config, progress=progress, run=run, debug=False):
             open(config.output_file_path, 'w').write(newick + '\n')
 
         return newick
+
+
+def get_linkage_from_tree(tree, linkage, distance):
+    """Get a cluster linkage matrix from a tree.
+
+    See https://stackoverflow.com/a/31036521
+    """
+    leaf_labels = tree.get_leaf_labels()
+    label_index_dict = {label: index for index, label in enumerate(leaf_labels)}
+
+    distance_matrix = np.zeros(len(leaf_labels), len(leaf_labels))
+    for first_label, second_label in combinations(leaf_labels):
+        distance = tree.get_distance(first_label, second_label)
+        first_index = label_index_dict[first_label]
+        second_index = label_index_dict[second_label]
+        distance_matrix[first_index, second_index] = \
+            distance_matrix[second_index, first_index] = distance
+
+    # Condense the distance matrix for clustering.
+    distance_vector = scipy_distance.squareform(distance_matrix)
+    linkage_matrix = hierarchy.linkage(distance_vector, method=linkage, metric=distance)
+
+    return linkage_matrix

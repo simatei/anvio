@@ -1,5 +1,3 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 """
     The anvi'o metapangenome module.
 
@@ -19,8 +17,7 @@ from anvio.errors import ConfigError
 from anvio.tables.miscdata import TableForLayerAdditionalData, TableForItemAdditionalData
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -304,6 +301,7 @@ class MetaPangenome(object):
 
         # add that bad boy to the database
         self.args.just_do_it = True
+        self.args.target_data_group = 'metapangenome'
         items_additional_data_keys = [('%s!%s' % (key_ECGs_and_EAGs, status)) for status in list_ECG_EAG_keys] + [key_ECG_EAG_ratio]
         TableForItemAdditionalData(self.args).add(items_additional_data_dict, items_additional_data_keys)
 
@@ -314,4 +312,3 @@ class MetaPangenome(object):
         self.add_genomes_across_metagenomes_dict_into_pan_database()
 
         self.add_ECG_EAG_ratio_per_gene_cluster_into_pan_database()
-

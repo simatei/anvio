@@ -1,5 +1,3 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 """The module that curates data for the interactive interface"""
 
 import os
@@ -12,7 +10,6 @@ import pandas as pd
 
 import anvio
 import anvio.tables as t
-import anvio.kegg as kegg
 import anvio.utils as utils
 import anvio.dbops as dbops
 import anvio.hmmops as hmmops
@@ -32,21 +29,17 @@ from anvio.variabilityops import VariabilitySuper
 from anvio.variabilityops import variability_engines
 from anvio.dbops import get_default_item_order_name
 from anvio.genomedescriptions import AggregateFunctions
+from anvio.tables.collections import TablesForCollections
+from anvio.metabolism.estimate import KeggMetabolismEstimator
 from anvio.errors import ConfigError, RefineError, GenesDBError
 from anvio.clusteringconfuguration import ClusteringConfiguration
-from anvio.dbops import ProfileSuperclass, ContigsSuperclass, PanSuperclass, TablesForStates, ProfileDatabase
 
-from anvio.tables.miscdata import (
-    TableForItemAdditionalData,
-    TableForLayerAdditionalData,
-    TableForLayerOrders,
-    TableForAminoAcidAdditionalData,
-)
-from anvio.tables.collections import TablesForCollections
+from anvio.dbops import ProfileSuperclass, ContigsSuperclass, PanSuperclass, PanGraphSuperclass, TablesForStates, ProfileDatabase
+from anvio.tables.miscdata import TableForItemAdditionalData, TableForLayerAdditionalData
+from anvio.tables.miscdata import TableForLayerOrders, TableForAminoAcidAdditionalData
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -161,17 +154,20 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
         # get additional data for items and layers, and get layer orders data.
         try:
             a_db_is_found = (os.path.exists(self.pan_db_path) if self.pan_db_path else False) or (os.path.exists(self.profile_db_path) if self.profile_db_path else False)
-            self.items_additional_data_keys, self.items_additional_data_dict = TableForItemAdditionalData(self.args).get() if a_db_is_found else ([], {})
+            if a_db_is_found:
+                self.items_additional_data_keys, self.items_additional_data_dict, self.items_additional_data_groups = TableForItemAdditionalData(self.args).get_all_flattened()
+            else:
+                self.items_additional_data_keys, self.items_additional_data_dict, self.items_additional_data_groups = [], {}, {}
             self.layers_additional_data_keys, self.layers_additional_data_dict = TableForLayerAdditionalData(self.args).get_all() if a_db_is_found else ([], {})
             self.layers_order_data_dict = TableForLayerOrders(self.args).get() if a_db_is_found else {}
         except GenesDBError as e:
-            self.items_additional_data_keys, self.items_additional_data_dict = [], {}
+            self.items_additional_data_keys, self.items_additional_data_dict, self.items_additional_data_groups = [], {}, {}
             self.layers_additional_data_keys, self.layers_additional_data_dict = [], {}
             self.layers_order_data_dict = {}
 
-            run.warning("Most likely the misc data module is complaining about a missing genes database. If that's the case,\
-                         you can ignore it as this will sort itself out in a second (this is a workaround for a design\
-                         bottleneck sadface.png): %s" % e.clear_text(), header="EXCEPTION OMMITTED (BUT PROBABLY YOU'RE FINE)", lc='yellow')
+            run.warning("Most likely the misc data module is complaining about a missing genes database. If that's the case, "
+                        "you can ignore it as this will sort itself out in a second (this is a workaround for a design "
+                        "bottleneck sadface.png): %s" % e.clear_text(), header="EXCEPTION OMMITTED (BUT PROBABLY YOU'RE FINE)", lc='yellow')
 
         for group_name in self.layers_additional_data_keys:
             layer_orders = TableForLayerOrders(self.args).update_orders_dict_using_additional_data_dict({},
@@ -206,11 +202,60 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
             self.split_names_of_interest = set([self.inspect_split_name])
             self.skip_check_names = True
 
+        if self.mode in ['full', 'collection', 'trnaseq', 'gene'] and not self.profile_db_path:
+            raise ConfigError("You must declare a profile database for this to work :(")
+
         if self.contigs_db_path:
             self.contigs_db_variant = utils.get_db_variant(self.contigs_db_path)
             self.completeness = Completeness(self.contigs_db_path)
             self.collections.populate_collections_dict(self.contigs_db_path)
+
+            # while we are here, let's make sure we are not working with apples and oranges here if there
+            # also a profile-db defined in this context.
+            if self.profile_db_path:
+                if self.mode == 'codon-frequencies':
+                    if os.path.exists(self.profile_db_path):
+                        raise ConfigError(f"Sorry, in this mode you have to specify a profile-db path for a profile-db "
+                                          f"TO BE generated for you by anvi'o, not a path for one that already exists :( "
+                                          f"It may be the case that you already have used `anvi-display-codon-frequencies` "
+                                          f"with a profile-db PATH to generate the file at '{self.profile_db_path}'. In this "
+                                          f"case, you should use the program `anvi-interactive` to visualize the data stored "
+                                          f"in that file by running `anvi-interactive -p {self.profile_db_path} --manual`")
+                else:
+                    utils.is_profile_db_and_contigs_db_compatible(self.profile_db_path, self.contigs_db_path)
+
+            # initialize ContigsSuperclass because we are normal people with a contigs-db
+            ContigsSuperclass.__init__(self, self.args)
+            self.init_splits_taxonomy(self.taxonomic_level)
         else:
+            # Why do we have these here? This question has somewhat a convoluted answer. In the previous
+            # iterations of the code, we would initialize the ContigsSuperclass regardless of whether we
+            # had a contigs_db_path or not. Since if there were no contigs_db_path, the ContigsSuperclass
+            # would initialize its member variables (which then would become the member variables of the
+            # Interactive class thorugh inheritcance), and would not complain about the absence of a
+            # contigs-db, and life would move on. BUT THEN, we changed the ContigsSuperclass to load
+            # data from its tables upon the 'first' access to its member variables for lazy loading.
+            # in this case, there were no empty variable names, but functions that are listening for these
+            # variables to be called upon. In the original version, the occurrence of these variables
+            # in the code below did not change anything. Since they were all None, [], or {}. But with
+            # lazy loading, they were place holders. So the when the downstream code accessed to a
+            # variable, it was no longer None, [], or {}, but it was something ContigsSuperclass
+            # designed to 'load'. And when it tried to load in cases where there were no contigs-db,
+            # such as in pan mode, became a real issue. That's why we are conditionally inheriting
+            # from the ContigsSuperclass here, and in instances where we are not, we are creating
+            # these variables and setting them to appropriate default values. This of course is a
+            # result of a bad design. The interactive.py was here before all the other modes, and when
+            # all modes of operation required a contigs-db. When other modes came, we did not have to
+            # reimplement everything because actually the code was written well enough to support
+            # additional modes. But introducing lazy loading caused other problems that we could not
+            # have foreseen since we have reasonable intelligence and not Godlike intelligence. YKWIM?
+            self.run = terminal.Run()
+            self.progress = terminal.Progress()
+            self.splits_basic_info = None
+            self.hmm_searches_dict = None
+            self.splits_taxonomy_dict = {}
+            self.split_sequences = None
+            self.gene_function_calls_initiated = False
             self.contigs_db_variant = None
             self.completeness = None
 
@@ -228,16 +273,6 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
                 self.mode = 'trnaseq'
             else:
                 self.mode = 'full'
-
-        if self.mode in ['full', 'collection', 'trnaseq', 'gene'] and not self.profile_db_path:
-            raise ConfigError("You must declare a profile database for this to work :(")
-
-        ContigsSuperclass.__init__(self, self.args)
-        self.init_splits_taxonomy(self.taxonomic_level)
-
-        # make sure we are not dealing with apples and oranges here.
-        if self.contigs_db_path and self.profile_db_path:
-            utils.is_profile_db_and_contigs_db_compatible(self.profile_db_path, self.contigs_db_path)
 
         self.P = lambda x: os.path.join(self.p_meta['output_dir'], x)
         self.cwd = os.getcwd()
@@ -257,6 +292,8 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
             self.load_trnaseq_mode()
         elif self.mode == 'functional':
             self.load_functional_mode()
+        elif self.mode == 'codon-frequencies':
+            self.load_codon_frequencies_mode()
         elif self.mode == 'pan':
             self.load_pan_mode()
         elif self.mode == 'collection':
@@ -289,7 +326,8 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
         self.prune_view_and_additional_data_dicts()
 
         self.process_external_item_order()
-        self.gen_alphabetical_orders_of_items()
+        self.gen_item_auto_order_length()
+        self.gen_item_auto_order_alphabetical()
 
         if not self.p_meta['default_item_order'] and len(self.p_meta['available_item_orders']):
             self.p_meta['default_item_order'] = self.p_meta['available_item_orders'][0]
@@ -478,14 +516,52 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
                              "the empty variables: %s." % ', '.join(['"%s"' % s for s in skipped_additional_data_layers]))
 
 
-    def gen_alphabetical_orders_of_items(self):
+    def gen_item_auto_order_length(self):
+        """Generate an items order based on item length when a contigs-db is present.
+
+        Since anvi'o soft-splits long contigs, each split that belongs to the same parent
+        contig will have a different length. Ordering solely based on item lengths will
+        break that linkage, thus, this function respets the 'parent' information and
+        first orders contigs based on length, and then orders splits with respect to the
+        length of contigs to which they belong.
+        """
+
+        if self.skip_auto_ordering or not self.contigs_db_path:
+            return
+
+        self.progress.new('Making items order: Length')
+        self.progress.update('...')
+
+        # get a dictionary to translate between contig names and split names
+        contig_name_to_splits_dict = utils.get_contig_name_to_splits_dict(self.contigs_db_path)
+
+        # get a list of contig names based on their lengths
+        contig_names_sorted_by_length = [tpl[0]
+                for tpl in sorted([(k, self.contigs_basic_info[k]['length'])
+                for k in self.contigs_basic_info], key = lambda x: x[1], reverse=True)]
+
+        split_names = set(self.displayed_item_names_ordered)
+
+        split_names_ordered_by_size = []
+        for contig_name in contig_names_sorted_by_length:
+            for split_name in sorted(contig_name_to_splits_dict[contig_name]):
+                if split_name in split_names:
+                    split_names_ordered_by_size.append(split_name)
+
+        self.p_meta['item_orders']['<> Length:none:none'] = {'type': 'basic', 'data': split_names_ordered_by_size[::-1]}
+        self.p_meta['available_item_orders'].append('<> Length:none:none')
+
+        self.progress.end()
+
+
+    def gen_item_auto_order_alphabetical(self):
         """This function populates self.p_meta with additional organizations of data, such as alphabetical ordering\
            of data items, etc. In the interface these additional orders appear in the 'items order' combo box"""
 
         if self.skip_auto_ordering:
             return
 
-        self.progress.new('Additional organizations')
+        self.progress.new('Making items order: Alphabetical')
         self.progress.update('...')
 
         # add an alphabetical order:
@@ -507,7 +583,7 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
 
         filesnpaths.is_file_exists(self.item_order_path)
 
-        item_order = [l.strip() for l in open(self.item_order_path, 'rU').readlines()]
+        item_order = [l.strip() for l in open(self.item_order_path, 'r').readlines()]
         self.run.info('Items order', 'An items order with %d items is found at %s.' % (len(item_order), self.item_order_path), mc='cyan')
 
         self.progress.new('External items order')
@@ -665,10 +741,10 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
             for view in views_table:
                 table_name = views_table[view]['target_table']
 
-                data = profile_db.db.get_table_as_dict(table_name)
+                data, header = profile_db.db.get_view_data(table_name)
 
                 self.views[view] = {'table_name': table_name,
-                                    'header': profile_db.db.get_table_structure(table_name)[1:],
+                                    'header': header,
                                     'dict': data}
 
             self.p_meta['default_view'] = sorted(list(self.views.keys()), reverse=True)[0]
@@ -687,6 +763,18 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
             self.default_view = self.p_meta['default_view']
             self.views[self.default_view] = {'header': view_data_columns[1:],
                                              'dict': utils.get_TAB_delimited_file_as_dictionary(view_data_path)}
+
+            # sanity check for items order stored in database, since we cannot check the consistency of items
+            # when we import items orders as the view data is not stored in the profile db
+            if item_orders_in_db:
+                for item_order in item_orders_in_db:
+                    if item_orders_in_db[item_order]['type'] == 'basic':
+                        for item in item_orders_in_db[item_order]['data']:
+                            if item not in self.views[self.default_view]['dict']:
+                                raise ConfigError(f"The basic items order {item_order} contains the item '{item}', "
+                                        f"but this item is not in your data file ({view_data_path}). Please ensure "
+                                        f"all item orderings in the profile database are consistent with the items "
+                                        f"in your input data file.")
         else:
             # no view data is provided... it is only the tree we have. we will creaet a mock 'view data dict'
             # here using what is in the tree.
@@ -775,7 +863,7 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
                                             row_ids_of_interest=self.split_names_of_interest)
 
             try:
-                clustering_id, newick = clustering.order_contigs_simple(config, progress=progress)
+                clustering_id, newick = clustering.order_contigs_simple(config, distance=self.distance, linkage=self.linkage, progress=progress)
             except Exception as e:
                 run.warning('Clustering has failed for "%s": "%s"' % (config_name, e))
                 progress.end()
@@ -804,6 +892,255 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
                                   "you have provided does not exist. If you don't care and want to start the "
                                   "interactive inteface with a random split from the profile database, please use "
                                   "the flag `--just-do-it`")
+
+
+    def load_codon_frequencies_mode(self):
+        """An interactive mode that serves to `anvi-display-codon-frequencies`"""
+
+        # some mode specific imports
+        from collections import Counter
+
+        from anvio.dbinfo import DBInfo
+        import anvio.codonusage as codonusage
+
+        # these are all going to be filled later nicely.
+        self.p_meta['item_orders'] = {}
+        self.p_meta['available_item_orders'] = []
+        self.p_meta['default_item_order'] = 'codon_frequencies'
+
+        # these are irrelevant to this mode, but necessary to fill in.
+        self.p_meta['splits_fasta'] = None
+        self.p_meta['output_dir'] = None
+        self.p_meta['views'] = {}
+        self.p_meta['db_type'] = 'profile'
+        self.p_meta['merged'] = True
+        self.p_meta['blank'] = True
+        self.splits_basic_info = {}
+        self.split_sequences = None
+
+        # set an output directory to store not-so-essential output files.
+        output_dir = filesnpaths.get_temp_directory_path()
+
+        J = lambda x: os.path.join(output_dir, x)
+
+        ###################################################################
+        # getting an instance from the codon usage class.
+        # FXIME: the next few lines of code should
+        # not be here and instead handled in the codonusage class.
+        ###################################################################
+        self.args.codon_to_amino_acid = codonusage.get_custom_encodings(self.args.encodings_txt)
+
+        if self.args.include_amino_acids and self.args.exclude_amino_acids:
+            raise ConfigError("Either `--include-amino-acids` or `--exclude-amino-acids` should be given, not both.")
+
+        if self.args.include_amino_acids:
+            self.args.exclude_amino_acids = []
+            for amino_acid in constants.amino_acids:
+                if amino_acid in self.args.include_amino_acids:
+                    continue
+                else:
+                    self.args.exclude_amino_acids.append(amino_acid)
+
+        self.args.pansequence_min_amino_acids = [int(self.args.pansequence_min_amino_acids[0]),
+                                                 float(self.args.pansequence_min_amino_acids[1])]
+
+        # get an instance and start working on real stuff but we have to be careful here. here is the
+        # problem: the self.args may contain a profile-db simply because the user wishes to know where
+        # their profile-db will be generated. but then if we pass that ot the SingleGenomeCodonUsage
+        # class, it will assume that the profile-db is a bona fide profile-db that is meant to
+        # contain profile-db data, rather than a path that leads to an empty file. so here we will
+        # do a good old args switcheroo from the old hacker's guide to the galaxy, and prevent any
+        # unexpected outcomes for young padawans.
+        args_without_profile_db = copy.deepcopy(self.args); args_without_profile_db.profile_db = None
+        single_genome_codon_usage = codonusage.SingleGenomeCodonUsage(args_without_profile_db, r=terminal.Run(verbose=False))
+
+        ###################################################################
+        # collecting some key data to build our interactive objects
+        ###################################################################
+
+        # we will first get the entirety of codon data so we can have some information on
+        # total number of codon and amino acid occurrence across the genome of interest
+        raw_frequency_df = single_genome_codon_usage.get_frequencies()
+        total_counts_per_codon = raw_frequency_df.sum().to_dict()
+        total_counts_per_aa = Counter({})
+        for codon in total_counts_per_codon:
+            aa = constants.codon_to_AA[codon]
+            total_counts_per_aa[aa] += total_counts_per_codon[codon]
+
+        # now get the frequency data considering user parameters
+        output_file = J('condon-frequency-data.txt')
+
+        frequency_df = single_genome_codon_usage.get_frequencies(return_amino_acids=self.args.return_amino_acids,
+                                                                 gene_caller_ids=self.args.gene_caller_ids,
+                                                                 relative=self.args.relative,
+                                                                 synonymous=self.args.synonymous,
+                                                                 sum_genes=self.args.sum,
+                                                                 average_genes=self.args.average,
+                                                                 gene_min_codons=self.args.gene_min_codons,
+                                                                 min_codon_filter=self.args.min_codon_filter,
+                                                                 drop_amino_acids=self.args.exclude_amino_acids,
+                                                                 sequence_min_amino_acids=self.args.sequence_min_amino_acids,
+                                                                 pansequence_min_amino_acids=self.args.pansequence_min_amino_acids,
+                                                                 infinity_to_zero=self.args.infinity_to_zero)
+
+        # Write output tables.
+        frequency_df.to_csv(output_file, sep='\t')
+
+        # get back the data dict with a prefix for visualization purposes.
+        data_dict = utils.get_TAB_delimited_file_as_dictionary(output_file, key_prefix='g_')
+
+        ###################################################################
+        # now we have the user-requested codon frequency information stored
+        # in `data_dict`. this will be the main 'view' of the interactive
+        # interface. here we will gather more additional data about genes
+        ###################################################################
+
+        # initialize functions
+        if not self.skip_init_functions:
+            self.init_functions()
+
+        # setup additional items data -- this is where we will go through every
+        # gene. remember, at this point every gene caller id has a prefix `g_`
+        # to avoid downstream issues, so one of the ways to ensure we keep track of gene calls is to
+        # have an additional data layer with the actual anvi'o gene caller ID information
+        additional_items_data = {}
+
+        # this is an extremely dumb way of doing this, but it is very convenient to
+        # keep track of ribosomal proteins
+        ribosomal_proteins = ["K02946", "K02906", "K02926", "K02930", "K02892", "K02886", "K02965",
+                              "K02890", "K02982", "K02878", "K02904", "K02961", "K02874", "K02895",
+                              "K02987", "K02931", "K02954", "K02994", "K02933", "K02912", "K02885",
+                              "K02881", "K02988", "K02907", "K02876", "K02919", "K02952", "K02948",
+                              "K02986", "K02883", "K02879", "K02871", "K02996", "K02992", "K02950",
+                              "K07590", "K02936", "K02979", "K02896", "K02935", "K02869", "K02864",
+                              "K02863", "K02867", "K02967", "K02956", "K02916", "K02887", "K02914",
+                              "K02939", "K02963", "K02990", "K02888", "K02899", "K02902", "K02913",
+                              "K02911", "K02909", "K02897", "K02959", "K02884", "K02968", "K02945",
+                              "K02970"]
+
+        for gene_call_with_prefix in data_dict:
+            gene_call = int(gene_call_with_prefix.lstrip('g_'))
+
+            if gene_call in self.gene_function_calls_dict and 'KOfam' in self.gene_function_calls_dict[gene_call]:
+                if self.gene_function_calls_dict[gene_call]['KOfam'] and self.gene_function_calls_dict[gene_call]['KOfam'][0] in ribosomal_proteins:
+                    d = {'gene_call': gene_call, 'function_category': 'Ribosomal Proteins'}
+                else:
+                    d = {'gene_call': gene_call, 'function_category': None}
+            else:
+                d = {'gene_call': gene_call, 'function_category': None}
+
+            d['length'] = self.genes_in_contigs_dict[gene_call]['stop'] - self.genes_in_contigs_dict[gene_call]['start']
+            d['direction'] = self.genes_in_contigs_dict[gene_call]['direction']
+
+            additional_items_data[gene_call_with_prefix] = d
+
+        ###################################################################
+        # now we have the user-requested codon frequency information AS WELL
+        # AS some additional information about our genes. time to lear nabout
+        # our codons
+        ###################################################################
+        codons_in_data_dict = next(iter(data_dict.values())).keys()
+        codons_to_display = [codon for codon in constants.coding_codons if codon in codons_in_data_dict]
+
+        # setup additional layer data
+        additional_layers_data = {}
+
+        # some simple stuff
+        for codon in codons_to_display:
+            additional_layers_data[codon] = {'amino_acid': constants.codon_to_AA[codon],
+                                             'codon_frequency': total_counts_per_codon[codon],
+                                             'amino_acid_frequency': total_counts_per_aa[constants.codon_to_AA[codon]]}
+
+        ###################################################################
+        # it is time to work our way through generating interactive interface
+        # related things
+        ###################################################################
+
+        self.p_meta['default_view'] = 'codon_frequencies_view'
+        self.default_view = self.p_meta['default_view']
+
+        # our 'samples', which is an olden way of saying 'layers' in anvi'o lingo, are individual codons we are about to display
+        self.p_meta['samples'] = codons_to_display
+        self.p_meta['sample_id'] = f"CODON FREQUENCIES FOR {DBInfo(self.args.contigs_db).project_name}"
+
+        # setup the views dict
+        self.views = {'codon_frequencies_view': {'header': codons_to_display,
+                                                 'dict': data_dict}}
+
+        # create a new, empty profile database for manual operations unless the user has already
+        # passed a path for one
+        self.profile_db_path = self.profile_db_path if self.profile_db_path else J('profile.db')
+        profile_db = ProfileDatabase(self.profile_db_path)
+        profile_db.create({'db_type': 'profile',
+                           'blank': True,
+                           'merged': True,
+                           'db_variant': 'codon-frequencies',
+                           'description': """This needs some work.""",
+                           'contigs_db_hash': None,
+                           'items_ordered': False,
+                           'samples': ', '.join(self.p_meta['samples']),
+                           'sample_id': self.p_meta['sample_id']})
+
+        # now we start working on our views and item orders.
+        for view in self.views:
+            # first, generate an items order for a given view:
+            items_order = clustering.get_newick_tree_data_for_dict(self.views[view]['dict'], zero_fill_missing=True, distance=self.distance, linkage=self.linkage)
+            item_order_name = f"{view[:-5]}"
+            self.p_meta['available_item_orders'].append(item_order_name)
+            self.p_meta['item_orders'][item_order_name] = {'type': 'newick', 'data': copy.deepcopy(items_order)}
+
+            # then add the items order to the database
+            dbops.add_items_order_to_db(self.profile_db_path, item_order_name, items_order, order_data_type_newick=True,
+                                        distance=self.distance, linkage=self.linkage, make_default=True if view == 'codon_frequencies_view' else False,
+                                        check_names_consistency=False)
+
+            # add vew tables to the database
+            TablesForViews(self.profile_db_path).create_new_view(view_data=self.views[view]['dict'],
+                                                                 table_name=f"{view}",
+                                                                 view_name=f"{view}",
+                                                                 from_matrix_form=True)
+
+        # let's do this here as well so our dicts are not pruned.
+        self.displayed_item_names_ordered = sorted(utils.get_names_order_from_newick_tree(items_order))
+
+        # item additional data into the profile database. please note that right after storing the items
+        # additional data into the newly generated profile-db, we will read the same data back just so they
+        # are accessible to the interactive class to visualize them. this is not quite necessary since we
+        # could in fact buld these two variables from scracth this way, but I like the idea of re-reading
+        # them since if something went wrong with the data the programmer will realize that before the
+        # interactive interface pulls up.
+        args = argparse.Namespace(profile_db=self.profile_db_path, target_data_table="items", just_do_it=True)
+        TableForItemAdditionalData(args, r=terminal.Run(verbose=False)).add(additional_items_data, ['gene_call', 'length', 'direction', 'function_category'], skip_check_names=True)
+        self.items_additional_data_keys, self.items_additional_data_dict = TableForItemAdditionalData(args, r=terminal.Run(verbose=False)).get()
+
+        # layer additional data into the profile database
+        args = argparse.Namespace(profile_db=self.profile_db_path, target_data_table="layers", just_do_it=True)
+        TableForLayerAdditionalData(args, r=terminal.Run(verbose=False)).add(additional_layers_data, ['amino_acid', 'codon_frequency', 'amino_acid_frequency'], skip_check_names=True)
+        layers_additional_data_keys, layers_additional_data_dict = TableForLayerAdditionalData(args, r=terminal.Run(verbose=False)).get()
+        self.layers_additional_data_keys, self.layers_additional_data_dict = {'default': layers_additional_data_keys}, {'default': layers_additional_data_dict}
+
+        # everything we need is in the database now. time to add a mini state:
+        mini_state = open(os.path.join(os.path.dirname(anvio.__file__), 'data/mini-states/display-codons.json')).read()
+        mini_state = mini_state.replace('CODON_FREQ_MAX', str(round(int(max(total_counts_per_codon.values()))))).replace('AA_FREQ_MAX', str(round(int(max(total_counts_per_aa.values())))))
+        TablesForStates(self.profile_db_path).store_state('default', mini_state)
+
+        # create an instance of states table
+        self.states_table = TablesForStates(self.profile_db_path)
+
+        # also populate collections, if there are any
+        self.collections.populate_collections_dict(self.profile_db_path)
+
+        # read description from self table, if it is not available get_description function will return placeholder text
+        self.p_meta['description'] = get_description_in_db(self.profile_db_path)
+
+        self.title = self.args.title or self.p_meta['sample_id']
+
+        run.warning("Your profile database to visualize the codon frequency data is ready, and stored in the "
+                    "output directory shown below. If you store a different state file, or collections into "
+                    "the profil database anvi'o is about to show you, you can always re-visualize the same "
+                    "data by running `anvi-interactive` on that profile database with `--manual` flag.",
+                    header="YOUR PROFILE-DB IS READY", lc="cyan")
+        run.info("Profile database path", self.profile_db_path, nl_after=1)
 
 
     def load_functional_mode(self):
@@ -866,7 +1203,7 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
         self.run.info('Only the best hits are considered', "False" if facc.aggregate_using_all_hits else "True", nl_after=1)
 
         # now we will work on views and clustering our data to get newick trees.
-        self.p_meta['default_view'] = 'presence_absence_view'
+        self.p_meta['default_view'] = 'functions_presence_absence_view'
         self.default_view = self.p_meta['default_view']
 
         # our 'samples' in this context are individual genomes we are about to display
@@ -874,10 +1211,10 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
         self.p_meta['sample_id'] = f"{facc.function_annotation_source} DISPLAY"
 
         # setup the views dict
-        self.views = {'frequency_view'       : {'header': list(facc.layer_names_considered),
-                                                'dict': facc.functions_across_layers_frequency},
-                      'presence_absence_view': {'header': list(facc.layer_names_considered),
-                                                'dict': facc.functions_across_layers_presence_absence}}
+        self.views = {'functions_frequency_view'       : {'header': sorted(list(facc.layer_names_considered)),
+                                                          'dict': facc.functions_across_layers_frequency},
+                      'functions_presence_absence_view': {'header': sorted(list(facc.layer_names_considered)),
+                                                          'dict': facc.functions_across_layers_presence_absence}}
 
         # create a new, empty profile database for manual operations
         if not os.path.exists(self.profile_db_path):
@@ -900,13 +1237,13 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
         for view in self.views:
             # first, generate an items order for a given view:
             items_order = clustering.get_newick_tree_data_for_dict(self.views[view]['dict'], zero_fill_missing=True, distance=self.distance, linkage=self.linkage)
-            item_order_name = f"{view[:-5]}"
+            item_order_name = f"{view[10:-5]}"
             self.p_meta['available_item_orders'].append(item_order_name)
             self.p_meta['item_orders'][item_order_name] = {'type': 'newick', 'data': copy.deepcopy(items_order)}
 
             # then add the items order to the database
             dbops.add_items_order_to_db(self.profile_db_path, item_order_name, items_order, order_data_type_newick=True,
-                                        distance=self.distance, linkage=self.linkage, make_default=True if view == 'presence_absence_view' else False,
+                                        distance=self.distance, linkage=self.linkage, make_default=True if view == 'functions_presence_absence_view' else False,
                                         check_names_consistency=False)
 
             # if there are more than one genome in the analysis (which should almost always be the case),
@@ -983,7 +1320,7 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
         if not len(self.split_names_of_interest):
             raise ConfigError("Something must have gone wrong :/ You are knee deep in refine mode, and have "
                               "zero split names to work with. You have to go back, Kate. Like, ALL the way "
-                              "back to complaining to the developers on Slack or something :(")
+                              "back to complaining to the developers on Discord or something :(")
 
         if not self.skip_hierarchical_clustering:
             item_orders = self.cluster_splits_of_interest()
@@ -1192,6 +1529,7 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
             raise ConfigError("So you want to display a pan genome without a pan database? Anvi'o is "
                                "confused :/")
 
+        # initialize PanSuperclass
         PanSuperclass.__init__(self, self.args)
 
         self.init_gene_clusters()
@@ -1425,7 +1763,7 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
                              "this step. Another way to do it is the good ol' way of ignoring these warnings as you usually "
                              "do. If you do the latter, you will probably be fine. But we wanted to keep you in the loop "
                              "just in case you are not fine and the code does not realize that yet. The sources for gene "
-                             "calls that will not be included in your gene view include these ones: '%s'." % \
+                             "calls that will not be included in your gene view include these ones: '%s'." %
                                     (len(gene_caller_ids_missing_in_gene_level_cov_stats_dict),
                                      ', '.join(gene_caller_sources_for_missing_gene_caller_ids_in_gene_level_cov_stats_dict)))
 
@@ -1558,6 +1896,8 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
                     items[item] = [i for i in items[item] if i in self.split_names_of_interest]
 
                 full_report = [i for i in full_report if i[5] in self.split_names_of_interest]
+        elif self.mode == 'codon-frequencies':
+            items, full_report = ContigsSuperclass.search_for_gene_functions(self, search_terms, verbose=False, requested_sources=requested_sources, genes_as_split_names=True)
         elif self.mode == 'pan':
             items, full_report = PanSuperclass.search_for_gene_functions(self, search_terms, verbose=False, requested_sources=requested_sources)
         else:
@@ -1583,7 +1923,7 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
             raise ConfigError("There are some split names in your additional view data file ('%s') that are missing from "
                                "split names characterized in the database. There are in fact %d of them. For instance, "
                                "here is a random split name that is in your additional view data, yet not in the database: "
-                               "'%s'. This is not going to work for anvi'o :/" \
+                               "'%s'. This is not going to work for anvi'o :/"
                                     % (self.additional_view_path, len(splits_in_additional_view_but_not_in_tree), splits_in_additional_view_but_not_in_tree.pop()))
 
         if splits_in_tree_but_not_in_view_data:
@@ -1596,7 +1936,7 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
 
         if splits_in_tree_but_not_in_database:
             raise ConfigError('Some split names found in your tree are missing from your database. Hard to '
-                               'know why is this the case, but here is a couple of them: %s'\
+                               'know why is this the case, but here is a couple of them: %s'
                                     % ', '.join(list(splits_in_tree_but_not_in_database)[0:5]))
 
         if self.additional_layers_path:
@@ -1718,14 +2058,25 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
             # (2) then add length and GC content IF we have sequences available
             if self.splits_basic_info:
                 basic_info_headers = ['length', 'gc_content']
+                if '__parent__' in view_headers:
+                    basic_info_headers.append('__parent__')
+                    view_headers = [h for h in view_headers if h != '__parent__']
                 json_header.extend(basic_info_headers)
+                self.items_additional_data_groups['basic_info'] = list(basic_info_headers)
 
             # (3) then add the view!
             json_header.extend(view_headers)
 
+            # add view headers to the 'default' group so they get a checkbox in the interface
+            if view_headers:
+                if 'default' not in self.items_additional_data_groups:
+                    self.items_additional_data_groups['default'] = []
+                self.items_additional_data_groups['default'] = list(view_headers) + self.items_additional_data_groups['default']
+
             # (4) then add 'additional' headers as the outer ring:
             if self.items_additional_data_keys:
-                self.items_additional_data_keys = sorted(self.get_layer_names_with_at_least_one_hit_for_splits(self.items_additional_data_keys, self.items_additional_data_dict))
+                keys_with_hits = set(self.get_layer_names_with_at_least_one_hit_for_splits(self.items_additional_data_keys, self.items_additional_data_dict))
+                self.items_additional_data_keys = [k for k in self.items_additional_data_keys if k in keys_with_hits]
                 json_header.extend(self.items_additional_data_keys)
 
             # (5) finally add hmm search results
@@ -1747,7 +2098,9 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
                 # let's sort these layers alphabetically
                 self.hmm_searches_header = sorted(self.hmm_searches_header)
 
-                json_header.extend([tpl[0] for tpl in self.hmm_searches_header])
+                hmm_layer_names = [tpl[0] for tpl in self.hmm_searches_header]
+                json_header.extend(hmm_layer_names)
+                self.items_additional_data_groups['HMM'] = hmm_layer_names
 
             # (6) add taxonomy, if exitsts:
             if len(self.splits_taxonomy_dict):
@@ -1762,14 +2115,18 @@ class Interactive(ProfileSuperclass, PanSuperclass, ContigsSuperclass):
 
                 # (2)
                 if self.splits_basic_info:
-                    json_entry.extend([self.splits_basic_info[split_name][header] for header in basic_info_headers])
+                    for header in basic_info_headers:
+                        if header == '__parent__':
+                            json_entry.append(view_dict[split_name].get('__parent__'))
+                        else:
+                            json_entry.append(self.splits_basic_info[split_name][header])
 
                 # (3) adding essential data for the view
-                json_entry.extend([view_dict[split_name][header] for header in view_headers])
+                json_entry.extend([view_dict[split_name][header] if header in view_dict[split_name] else 0 for header in view_headers])
 
                 # (4) adding additional layers
                 if self.items_additional_data_keys:
-                    json_entry.extend([self.items_additional_data_dict[split_name][header] if split_name in self.items_additional_data_dict else None for header in self.items_additional_data_keys])
+                    json_entry.extend([self.items_additional_data_dict.get(split_name, {}).get(header) for header in self.items_additional_data_keys])
 
                 # (5) adding hmm stuff
                 if self.hmm_searches_dict:
@@ -1955,35 +2312,67 @@ class StructureInteractive(VariabilitySuper, ContigsSuperclass):
 
 
     def get_model_info(self, gene_callers_id):
-        """Returns information about the protein model, e.g. template IDs, DOPE_score, etc"""
+        """Returns information about the protein model to display in the interface
+
+        What is reported depends on the engine that predicted the structure. MODELLER reports the
+        per-model DOPE/GA341/molpdf scores and the PDB templates it used. ColabFold is template-free
+        and reports mean pLDDT and pTM instead. External structures have neither scores nor templates.
+        """
 
         structure_db = structureops.StructureDatabase(self.structure_db_path, 'none', ignore_hash=True)
+        engine = structure_db.db.get_meta_value('engine', return_none_if_not_in_table=True) or 'modeller'
 
-        models = structure_db.db.get_table_as_dataframe(
-            'models',
-            columns_of_interest=['GA341_score', 'DOPE_score', 'molpdf', 'picked_as_best'],
-            where_clause='corresponding_gene_call = %d' % gene_callers_id,
-        ).rename(columns={
-            'DOPE_score': 'DOPE',
-            'GA341_score': 'GA341',
-        })
-        models['Models tried'] = models.shape[0]
-        models = models.loc[models['picked_as_best'] == 1, ['DOPE', 'GA341', 'molpdf', 'Models tried']].reset_index(drop=True)
+        if engine == 'modeller':
+            models = structure_db.db.get_table_as_dataframe(
+                'models',
+                columns_of_interest=['GA341_score', 'DOPE_score', 'molpdf', 'picked_as_best'],
+                where_clause='protein_id = %d' % gene_callers_id,
+            ).rename(columns={
+                'DOPE_score': 'DOPE',
+                'GA341_score': 'GA341',
+            })
+            models['Models tried'] = models.shape[0]
+            models = models.loc[models['picked_as_best'] == 1, ['DOPE', 'GA341', 'molpdf', 'Models tried']].reset_index(drop=True)
 
-        templates = structure_db.db.get_table_as_dataframe(
-            'templates',
-            columns_of_interest=['pdb_id', 'chain_id', 'percent_similarity', 'align_fraction'],
-            where_clause='corresponding_gene_call = %d' % gene_callers_id,
-        ).rename(columns={
-            'pdb_id': 'PDB',
-            'chain_id': 'Chain',
-            'percent_similarity': '%Identity',
-            'align_fraction': 'Align fraction',
-        })[['PDB', 'Chain', '%Identity', 'Align fraction']]
+            templates = structure_db.db.get_table_as_dataframe(
+                'templates',
+                columns_of_interest=['pdb_id', 'chain_id', 'percent_similarity', 'align_fraction'],
+                where_clause='protein_id = %d' % gene_callers_id,
+            ).rename(columns={
+                'pdb_id': 'PDB',
+                'chain_id': 'Chain',
+                'percent_similarity': '%Identity',
+                'align_fraction': 'Align fraction',
+            })
+            templates = templates[['PDB', 'Chain', '%Identity', 'Align fraction']]
+
+        elif engine == 'colabfold':
+            models = structure_db.db.get_table_as_dataframe(
+                'models',
+                columns_of_interest=['mean_plddt', 'ptm', 'picked_as_best'],
+                where_clause='protein_id = %d' % gene_callers_id,
+            ).rename(columns={
+                'mean_plddt': 'Mean pLDDT',
+                'ptm': 'pTM',
+            })
+            models['Models tried'] = models.shape[0]
+            models = models.loc[models['picked_as_best'] == 1, ['Mean pLDDT', 'pTM', 'Models tried']].reset_index(drop=True)
+
+            # drop any confidence metric that was not stored, so the interface does not show it
+            models = models.dropna(axis=1, how='all')
+
+            # ColabFold is template-free
+            templates = pd.DataFrame({})
+
+        else:
+            # external structures have neither MODELLER-style scores nor templates
+            models = pd.DataFrame({})
+            templates = pd.DataFrame({})
 
         structure_db.disconnect()
 
         return {
+            'engine': engine,
             'models': models.to_json(orient='index'),
             'templates': templates.to_json(orient='index'),
         }
@@ -2256,6 +2645,18 @@ class StructureInteractive(VariabilitySuper, ContigsSuperclass):
                 'step': 0.01,
                 'min': 0,
                 'max': 1,
+            },
+            {
+                # only populated for ColabFold structures; dropped by the filter below for other
+                # engines because `plddt` is not among their variability data columns
+                'name': 'plddt',
+                'title': 'pLDDT',
+                'as_view': True,
+                'as_filter': 'slider',
+                'data_type': 'float',
+                'step': 1,
+                'min': 0,
+                'max': 100,
             },
             {
                 'name': 'sec_struct',
@@ -2687,7 +3088,7 @@ class StructureInteractive(VariabilitySuper, ContigsSuperclass):
         from_contigs_db = self.amino_acid_additional_data.get_gene_dataframe(gene_callers_id)
 
         residue_info = from_structure_db.merge(from_contigs_db, 'left', on='codon_order_in_gene')
-        residue_info.drop(['entry_id', 'corresponding_gene_call', 'codon_order_in_gene'], axis=1, inplace=True)
+        residue_info.drop(['entry_id', 'protein_id', 'codon_order_in_gene'], axis=1, inplace=True)
 
         residue_info_types = residue_info.drop('codon_number', axis=1).aggregate([numpy.min, numpy.max, numpy.dtype]).T
         residue_info_types['dtype'] = residue_info_types['dtype'].astype(str)
@@ -2923,11 +3324,36 @@ class MetabolismInteractive():
         A = lambda x: self.args.__dict__[x] if x in self.args.__dict__ else None
         self.contigs_db_path = A('contigs_db') #TODO delete if we don't need this
 
-        self.estimator = kegg.KeggMetabolismEstimator(args)
+        self.estimator = KeggMetabolismEstimator(args)
 
 
     def get_metabolism_data(self):
         return self.estimator.get_metabolism_data_for_visualization()
+
+
+class PangraphInteractive(PanGraphSuperclass):
+    def __init__(self, args, run=run, progress=progress):
+        self.mode = "pangraph"
+
+        self.args = args
+        self.run = run
+        self.progress = progress
+
+        A = lambda x: self.args.__dict__[x] if x in self.args.__dict__ else None
+        self.pan_graph_db_path = A('pan_graph_db')
+
+        if not self.pan_graph_db_path:
+            raise ConfigError("Unfortunately you can only use this program with a pangenome graph database.")
+
+        PanGraphSuperclass.__init__(self, self.args, r=self.run, p=self.progress)
+
+        self.collections = ccollections.Collections()
+        self.collections.populate_collections_dict(self.pan_graph_db_path)
+
+        self.init_pangenome_graph()
+        self.init_synteny_gene_clusters()
+        self.init_synteny_gene_clusters_functions()
+        self.init_synteny_gene_clusters_functions_summary_dict()
 
 
 class ContigsInteractive():
@@ -2948,7 +3374,7 @@ class ContigsInteractive():
                               "member. Not like the way you tried it with no input paths whatsoever :/")
 
         for contig_db_path in self.args.input:
-            self.contigs_stats[contig_db_path] = summarizer.ContigSummarizer(contig_db_path).get_summary_dict_for_assembly()
+            self.contigs_stats[contig_db_path] = summarizer.ContigSummarizer(contig_db_path, run=terminal.Run(verbose=False)).get_summary_dict_for_assembly()
 
         self.tables = {}
         self.generate_tables()
@@ -2956,7 +3382,7 @@ class ContigsInteractive():
 
     def generate_tables(self):
         # let's keep track of all keys we will need to access later from the interface. if
-        # we don't do this, non-standard keys (such as 'Gene caller (prodigal)' becomes very
+        # we don't do this, non-standard keys (such as 'Gene caller (pyrodigal-gv)' becomes very
         # inaccessable when we need to access to it the way we access to 'N50' or 'Contig
         # Lengths'):
         self.human_readable_keys = []
@@ -2990,10 +3416,7 @@ class ContigsInteractive():
         MIN_L = lambda: [min(lengths) for lengths in contig_lengths_for_all]
         basic_stats.append(['Longest Contig'] + MAX_L())
         basic_stats.append(['Shortest Contig'] + MIN_L())
-
-        self.progress.update('Number of genes ...')
-        contig_lengths_for_all = [c['contig_lengths'] for c in self.contigs_stats.values()]
-        basic_stats.append(['Num Genes (' + constants.default_gene_caller + ')'] + [c['num_genes'] for c in self.contigs_stats.values()])
+        basic_stats.append(['Mean Contig Length (trim 10%)'] + [f"{c['contig_length_trimmed_mean_10pct']:.2f}" if isinstance(c['contig_length_trimmed_mean_10pct'], (int, float)) else c['contig_length_trimmed_mean_10pct'] for c in self.contigs_stats.values()])
 
         self.progress.update('N/L values ...')
         n_values = [c['n_values'] for c in self.contigs_stats.values()]
@@ -3006,8 +3429,18 @@ class ContigsInteractive():
         basic_stats.append(['N75'] + L(74))
         basic_stats.append(['N90'] + L(89))
 
+        # gene stats in their own section
+        self.progress.update('Gene stats ...')
+        gene_stats = []
+        gene_stats.append(['Num Genes'] + [c['num_genes'] for c in self.contigs_stats.values()])
+        gene_stats.append(['Avg Gene Length'] + [f"{c['avg_gene_length']:.2f}" if isinstance(c['avg_gene_length'], (int, float)) else c['avg_gene_length'] for c in self.contigs_stats.values()])
+        gene_stats.append(['Avg Gene Length (trim 10%)'] + [f"{c['avg_gene_length_trimmed_10pct']:.2f}" if isinstance(c['avg_gene_length_trimmed_10pct'], (int, float)) else c['avg_gene_length_trimmed_10pct'] for c in self.contigs_stats.values()])
+        gene_stats.append(['Min Gene Length'] + [c['min_gene_length'] for c in self.contigs_stats.values()])
+        gene_stats.append(['Max Gene Length'] + [c['max_gene_length'] for c in self.contigs_stats.values()])
+
         self.tables['basic_stats'] = basic_stats
-        self.human_readable_keys.extend([e[0] for e in basic_stats])
+        self.tables['gene_stats'] = gene_stats
+        self.human_readable_keys.extend([e[0] for e in basic_stats + gene_stats])
 
         ##
         ##  Table for hmm hits
@@ -3060,3 +3493,123 @@ class ContigsInteractive():
         self.tables['scg'] = scg_table
 
         self.progress.end()
+
+
+class AdHocRunGenerator:
+    """From a matrix file to full-blown anvi'o interface.
+
+       This is a class to take in a view data matrix at minimum, and create all
+       necessary files for an anvi'o interactive interface call in manual mode."""
+
+    def __init__(self, output_directory, view_data, additional_view_data, samples, skip_clustering_view_data=False, run=run, progress=progress, distance=None, linkage=None):
+        self.run = run
+        self.progress = progress
+
+        self.profile_db_path = None
+
+        self.view_data = view_data
+        self.additional_view_data = additional_view_data
+        self.samples = samples
+
+        self.skip_clustering_view_data = skip_clustering_view_data
+        self.delete_output_directory_if_exists = False
+
+        # for clustering
+        self.distance = distance or constants.distance_metric_default
+        self.linkage = linkage or constants.distance_metric_default
+
+        self.output_directory = output_directory
+
+
+    def sanity_check(self):
+        clustering.is_distance_and_linkage_compatible(self.distance, self.linkage)
+
+        if os.path.exists(self.output_directory) and not self.delete_output_directory_if_exists:
+            raise ConfigError("AdHocRunGenerator will not work with an existing directory. Please provide a new "
+                               "path, or use the bool member 'delete_output_directory_if_exists' to overwrite "
+                               "any existing directory.")
+
+        filesnpaths.gen_output_directory(self.output_directory, delete_if_exists=self.delete_output_directory_if_exists, dont_warn=True)
+
+
+    def get_output_file_path(self, file_name):
+        return os.path.join(self.output_directory, file_name)
+
+
+    def generate(self):
+        self.sanity_check()
+
+        # write view data
+        view_data_path = self.get_output_file_path('view.txt')
+        self.run.info("View data file", view_data_path)
+        utils.store_dict_as_TAB_delimited_file(self.view_data, view_data_path, headers = ['contig'] + self.samples)
+
+        # generate newick and write to file
+        if not self.skip_clustering_view_data:
+            tree_path = self.get_output_file_path('tree.txt')
+            newick = clustering.get_newick_tree_data_for_dict(self.view_data, distance = self.distance, linkage=self.linkage)
+            self.run.info("Tree file", tree_path)
+
+            with open(tree_path, 'w') as f:
+                f.write(newick)
+
+        # create new profile.db and populate additional data
+        self.profile_db_path = self.get_output_file_path('profile.db')
+        self.run.info('Profile database', self.profile_db_path)
+
+        args = argparse.Namespace()
+        args.profile_db = self.profile_db_path
+        args.manual_mode = True
+        args.dry_run = True
+        args.view_data = view_data_path
+        args.tree = tree_path
+        args.title = None
+        Interactive(args)
+
+        self.populate_additional_data()
+
+        self.add_state('default')
+
+        self.run.info_single("Good news, your data is ready.", nl_before=1, mc='green')
+        self.run.info_single("Please run 'anvi-interactive --manual -p %s --tree %s --view-data %s'" % (self.profile_db_path, tree_path, view_data_path), cut_after=0, nl_after=1, mc='green')
+
+
+    def add_state(self, state_name, state_json=None, state_path=None):
+        if not self.profile_db_path:
+            raise ConfigError("You must call `self.generate()` before calling this member function :/")
+
+        if state_json or state_path:
+            t.states.TablesForStates(self.profile_db_path).store_state(state_name, state_json if state_json else open(state_path).read())
+        else:
+            t.states.TablesForStates(self.profile_db_path).store_state('default', '{"version": "3"}')
+
+
+    def add_items_additional_data(self, additional_data, item_names):
+        if not self.profile_db_path:
+            raise ConfigError("You must call `self.generate()` before calling this member function :/")
+
+        table = t.miscdata.TableForItemAdditionalData(argparse.Namespace(profile_db=self.profile_db_path), r=self.run)
+        table.add(additional_data, item_names, skip_check_names=True)
+
+
+    def add_layers_additional_data(self, additional_data, layer_names):
+        if not self.profile_db_path:
+            raise ConfigError("You must call `self.generate()` before calling this member function :/")
+
+        table = t.miscdata.TableForLayerAdditionalData(argparse.Namespace(profile_db=self.profile_db_path), r=self.run)
+        table.add(additional_data, layer_names, skip_check_names=True)
+
+
+    def populate_additional_data(self):
+        if not self.additional_view_data:
+            return
+
+        if not self.profile_db_path:
+            raise ConfigError("You must call `self.generate()` before calling this member function :/")
+
+        table = t.miscdata.TableForItemAdditionalData(argparse.Namespace(profile_db=self.profile_db_path))
+        table.add(self.additional_view_data, ['Competing NTs', 'Position in codon', 'Gene callers ID'], skip_check_names=True)
+
+        table = t.miscdata.TableForLayerOrders(argparse.Namespace(profile_db=self.profile_db_path))
+        layer_newick = clustering.get_newick_tree_data_for_dict(self.view_data, transpose=True, distance = self.distance, linkage=self.linkage)
+        table.add({'default': {'data_type': 'newick', 'data_value': layer_newick}})

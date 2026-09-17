@@ -11,7 +11,7 @@
 #     BUILDKIT_PROGRESS=plain docker build -t meren/anvio:$ANVIO_VERSION .
 #
 
-FROM continuumio/miniconda3:4.11.0
+FROM continuumio/miniconda3:26.1.1
 ENV ANVIO_VERSION "7.1_structure"
 
 SHELL ["/bin/bash", "--login", "-c"]
@@ -72,7 +72,7 @@ RUN rm anvio-7.1.tar.gz
 # Setup anvi'o databases
 ##############################################################
 RUN anvi-setup-interacdome
-RUN anvi-setup-kegg-kofams --kegg-snapshot v2020-12-23
+RUN anvi-setup-kegg-data --kegg-snapshot v2020-12-23
 RUN anvi-setup-pfams --pfam-version 33.1
 RUN anvi-setup-ncbi-cogs --cog-version COG20
 

@@ -1,18 +1,49 @@
-//  Edit Attributes For Multiple Layers
+/**
+ * Edit Attributes For Multiple Layers
+ *
+ *  Authors: Ozcan Esen
+ *           Dogan Can Kilment
+ *
+ * Copyright 2015-2021, The anvi'o project (http://anvio.org)
+ *
+ * Anvi'o is a free software. You can redistribute this program
+ * and/or modify it under the terms of the GNU General Public
+ * License as published by the Free Software Foundation, either
+ * version 3 of the License, or (at your option) any later version.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with anvi'o. If not, see <http://opensource.org/licenses/GPL-3.0>.
+ *
+ * @license GPL-3.0+ <http://opensource.org/licenses/GPL-3.0>
+ */
 
 $(document).ready(function() {
     $('.select_layer').on('change', function() {
         var table = $(this).closest('table');
-        var layer_name = this.value;
+        var input = this.value;
         // clean prior selections
         $(table).find('.layer_selectors:visible').prop('checked', false);
 
-        if(layer_name){ // if layer_name is empty, there is nothing to select, move on.
+        if(input){ // if input is empty, there is nothing to select, move on.
+            // split on semicolons so users can provide multiple search terms
+            var terms = input.split(';').map(function(t){ return t.trim(); }).filter(function(t){ return t.length > 0; });
+
+            // build a regex for each term: escape regex-special chars, then
+            // turn user-facing '*' wildcards into '.*'
+            var patterns = terms.map(function(term){
+                var escaped = term.replace(/([.+?^${}()|[\]\\])/g, '\\$1');
+                escaped = escaped.replace(/\*/g, '.*');
+                return new RegExp(escaped, 'i');
+            });
+
             $(table).find('.titles').each(
                 function(){
-                    if (this.title.toLowerCase().indexOf(layer_name.toLowerCase()) > -1)
-                    {
-                        $(this).parent().find('.layer_selectors').prop('checked','checked');
+                    var title = this.title;
+                    for (var i = 0; i < patterns.length; i++) {
+                        if (patterns[i].test(title)) {
+                            $(this).parent().find('.layer_selectors').prop('checked','checked');
+                            break;
+                        }
                     }
                 }
             );
@@ -62,7 +93,7 @@ $(document).ready(function() {
 
     $('.input-height-multiple, .input-margin-multiple, .input-min-multiple, .input-max-multiple').on('change', function() {
         var new_val = this.value;
-        var target_selector = '.' + this.getAttribute('class').replace('-multiple', '') + ':enabled';
+        var target_selector = '.' + this.getAttribute('class').split(' ').pop().replace('-multiple', '') + ':enabled';
         var table = $(this).closest('table');
 
         $(table).find('.layer_selectors:checked:visible').each(
@@ -77,7 +108,9 @@ $(document).ready(function() {
         var new_val = this.value;
         if (new_val == "")
             return;
-        var target_selector = '.' + this.getAttribute('class').replace('_multiple', '');
+        // get last item of class name, which is the target selector
+        // Make sure to remove _multiple from the class name
+        var target_selector = '.' + this.getAttribute('class').split(' ').pop().replace('_multiple', '');
         var table = $(this).closest('table');
 
         $(table).find('.layer_selectors:checked:visible').each(
@@ -85,7 +118,7 @@ $(document).ready(function() {
                 var row = $(this).parent().parent();
                 var combo = $(row).find(target_selector);
 
-                if (combo.find('option[value="' + new_val + '"]').length > 0) 
+                if (combo.find('option[value="' + new_val + '"]').length > 0)
                 {
                     combo.val(new_val).trigger('change');
                     return;
@@ -104,4 +137,97 @@ $(document).ready(function() {
             }
         );
     });
+
+    // click any layer name to expand/collapse all names in that table
+    $(document).on('click', '.titles', function() {
+        $(this).closest('table').find('.titles').toggleClass('titles-expanded');
+    });
+
+    // per-layer visibility toggle
+    $(document).on('click', '.layer-visibility', function() {
+        var $icon = $(this);
+        var $row = $icon.closest('tr');
+        $icon.toggleClass('bi-eye bi-eye-slash');
+        $row.toggleClass('layer-hidden');
+    });
+
+    // bulk hide selected layers
+    $('.layer-visibility-hide-multiple').on('click', function() {
+        var table = $(this).closest('table');
+        table.find('.layer_selectors:checked:visible').each(function() {
+            var $row = $(this).closest('tr');
+            var $icon = $row.find('.layer-visibility');
+            $icon.removeClass('bi-eye').addClass('bi-eye-slash');
+            $row.addClass('layer-hidden');
+        });
+    });
+
+    // bulk show selected layers
+    $('.layer-visibility-show-multiple').on('click', function() {
+        var table = $(this).closest('table');
+        table.find('.layer_selectors:checked:visible').each(function() {
+            var $row = $(this).closest('tr');
+            var $icon = $row.find('.layer-visibility');
+            $icon.removeClass('bi-eye-slash').addClass('bi-eye');
+            $row.removeClass('layer-hidden');
+        });
+    });
+});
+
+$(document).ready(function() {
+    $('.select_bins').on('input', function() {
+        var input_value = this.value.toLowerCase();
+        var table = $('#bins-table');
+        var colorPicker = $('#picker_multiple_bins');
+
+        $('#picker_multiple_bins').css('background-color', '#FFFFFF').attr('color', '#FFFFFF');
+        let matchCount = 0;
+
+        table.find('.bin-row').each(function() {
+            var bin_name = $(this).find('.bin-name').val().toLowerCase();
+            var bin_color = $(this).find('.colorpicker').attr('color');
+
+            if (bin_name.includes(input_value)) {
+                $(this).show();
+                matchCount++;
+                colorPicker.css('background-color', bin_color).attr('color', bin_color);
+            } else {
+                $(this).hide();
+            }
+        });
+
+        updateMatchCount(matchCount);
+
+    });
+
+    $('.select_bins').on('keypress', function(e) {
+        if (e.which === 13) {
+            applyColorToBins();
+        }
+    });
+
+    $('#apply_color_button').on('click', function() {
+        applyColorToBins();
+    });
+
+    function applyColorToBins() {
+        var input_value = $('.select_bins').val().toLowerCase();
+        var selectedColor = $('#picker_multiple_bins').attr('color');
+        let matchCount = 0;
+
+        $('#bins-table').find('.bin-row').each(function() {
+            var bin_name = $(this).find('.bin-name').val().toLowerCase();
+            if (bin_name.includes(input_value)) {
+                $(this).find('.colorpicker').css('background-color', selectedColor).attr('color', selectedColor);
+                matchCount++;
+            }
+        });
+
+        updateMatchCount(matchCount);
+
+    }
+
+    function updateMatchCount(count) {
+        $('#apply_color_button').text('Apply (' + count + ' matches)');
+    }
 });

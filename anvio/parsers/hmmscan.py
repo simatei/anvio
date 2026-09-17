@@ -1,4 +1,3 @@
-# -*- coding: utf-8
 """Parser for HMMER's various outputs"""
 
 import anvio
@@ -12,8 +11,7 @@ import numpy as np
 import pandas as pd
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -54,21 +52,21 @@ class HMMERStandardOutput(object):
         | ...           ...         ...    ...     ...  ...    ...   ...           ...
         | 2896  Voltage_CLC  PF00654.19    320       1    !  210.9  29.1  1.700000e-66
         | 2897         YkuD  PF03734.13     30       1    !   48.2   0.2  8.400000e-17
-        | 
+        |
         |           i-evalue  hmm_start  hmm_stop hmm_bounds  ali_start  ali_stop  \
         | 0     6.600000e-22          1       237         [.          4       243
         | 1     1.700000e-07          1        95         [.          4        92
         | ...            ...        ...       ...        ...        ...       ...
         | 2896  7.800000e-64          3       352         ..         61       390
         | 2897  3.800000e-14          2       146         .]        327       459
-        | 
+        |
         |      ali_bounds  env_start  env_stop env_bounds  mean_post_prob  \
         | 0            ..          4       254         ..            0.74
         | 1            ..          4       148         ..            0.72
         | ...         ...        ...       ...        ...             ...
         | 2896         ..         59       392         ..            0.94
         | 2897         ..        326       459         ..            0.78
-        | 
+        |
         |       match_state_align              comparison_align             sequence_align
         | 0     vvtGggGFlGrrivkeLlrl...  +v+Gg+G++G++ v +L++ ...  LVLGGAGYIGSHAVDQLISK...
         | 1     vvtGggGFlGrrivkeLlrl...  ++ Gg+GFlG++i k L+++...  IIFGGSGFLGQQIAKILVQR...
@@ -79,7 +77,7 @@ class HMMERStandardOutput(object):
     If you're confused about the meaning of these columns, please see starting from page 32
     of the HMMER guide http://eddylab.org/software/hmmer/Userguide.pdf. There you will be able
     to with relative ease correlate the column names in these tables to what is described
-    meticulously in the tutorial. For example, `best_dom_bias` refers to the the 'bias (best 1
+    meticulously in the tutorial. For example, `best_dom_bias` refers to the 'bias (best 1
     domain)' column.
 
     (3) ali_info is a nested dictionary that can be used to access on a per-hit basis which residues
@@ -770,4 +768,3 @@ class HMMERTableOutput(Parser):
             return annotations_dict, bit_score_info_dict
 
         return annotations_dict
-

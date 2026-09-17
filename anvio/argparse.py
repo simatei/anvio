@@ -1,5 +1,3 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 """Overloading Python argparse for anvi'o purposes"""
 
 import os
@@ -7,7 +5,8 @@ import sys
 import argparse
 import textwrap
 
-from colored import fg, bg, attr
+from colored import fg, attr
+from rich_argparse import RichHelpFormatter
 
 import anvio
 import anvio.docs as docs
@@ -16,11 +15,9 @@ import anvio.terminal as terminal
 from anvio.programs import Program
 from anvio.errors import ConfigError
 from anvio.dbinfo import FindAnvioDBs
-from anvio.utils import is_program_exists as get_program_path
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __maintainer__ = "A. Murat Eren"
@@ -32,6 +29,8 @@ P = terminal.pluralize
 
 
 class ArgumentParser(argparse.ArgumentParser):
+    num_threads_not_provided = object()
+
     def __init__(self, description="No description :/", epilog=None):
         super().__init__()
 
@@ -41,19 +40,74 @@ class ArgumentParser(argparse.ArgumentParser):
         self.anvio_allowed_ad_hoc_flags = ['--version', '--debug', '--force', '--fix-sad-tables',
                                            '--quiet', '--no-progress', '--as-markdown', '--display-db-calls',
                                            '--force-use-my-tree', '--force-overwrite', '--tmp-dir',
-                                           '--I-know-this-is-not-a-good-idea']
+                                           '--I-know-this-is-not-a-good-idea', '--include-stray-KOs']
+
+
+    def get_num_threads_action(self):
+        for action in self._actions:
+            if action.dest == 'num_threads':
+                return action
+
+        return None
+
+
+    def get_num_threads_from_environment(self):
+        try:
+            num_threads = int(os.environ['ANVIO_THREADS'])
+        except ValueError:
+            raise ConfigError("The environmental variable `ANVIO_THREADS` must be a positive integer. "
+                              f"But anvi'o found `{os.environ['ANVIO_THREADS']}` there :/")
+
+        if num_threads <= 0:
+            raise ConfigError(f"The environmental variable `ANVIO_THREADS` must be a positive integer. "
+                              f"`{num_threads}` is not it :/")
+
+        return num_threads
+
+
+    def parse_known_args(self, args=None, namespace=None):
+        num_threads_action = self.get_num_threads_action()
+
+        if not num_threads_action:
+            return super().parse_known_args(args, namespace)
+
+        args_to_parse = sys.argv[1:] if args is None else args
+        if '-h' in args_to_parse or '--help' in args_to_parse:
+            return super().parse_known_args(args, namespace)
+
+        default_num_threads = num_threads_action.default
+        num_threads_action.default = self.num_threads_not_provided
+
+        try:
+            args, unknown = super().parse_known_args(args, namespace)
+        finally:
+            num_threads_action.default = default_num_threads
+
+        if args.num_threads is self.num_threads_not_provided:
+            if 'ANVIO_THREADS' in os.environ:
+                args.num_threads = self.get_num_threads_from_environment()
+            else:
+                args.num_threads = default_num_threads
+
+        return args, unknown
 
 
     def get_anvio_epilogue(self):
         """Function that formats the additional message that appears at the end of help."""
 
+        # Here we intend to collect the requires and provides statements from anvi'o programs.
+        # but the recovery of this 'epilogue' will yield an error for scripts that are not listed
+        # in the $PATH, which can happen during the earlier stages of program development. so,
+        # if we can't recover the epilogue, we go long hair don't care and return none.
+        try:
+            epilog = self.get_requires_and_provides_statements_for_program()
+        except:
+            return None
+
         version = anvio.anvio_version_for_help_docs
 
-        general_help = f"https://merenlab.org/software/anvio/help/{version}"
+        general_help = f"https://anvio.org/help/{version}"
         program_help = f"{general_help}/programs/{self.prog}"
-
-        # starting with the requires / provides statements
-        epilog = self.get_requires_and_provides_statements_for_program()
 
         if os.path.exists(os.path.join(os.path.dirname(docs.__file__), f"programs/{self.prog}.md")):
             if atty:
@@ -79,13 +133,18 @@ class ArgumentParser(argparse.ArgumentParser):
 
         requires_and_provides_statements = []
 
-        program = Program(get_program_path(self.prog))
-        requires = [v.id for v in program.meta_info['requires']['value']]
-        provides = [v.id for v in program.meta_info['provides']['value']]
+        def _get_values_for(statement):
+            return [v.id for v in program.meta_info[statement]['value']]
 
-        def get_block(statement, header):
+        program = Program(self.prog)
+        requires = _get_values_for('requires')
+        provides = _get_values_for('provides')
+        can_use = _get_values_for('can_use')
+        can_provide = _get_values_for('can_provide')
+
+        def get_block(statement, header=None, extra_items=None, extra_verb=''):
             blocks = []
-            if len(requires):
+            if len(statement):
                 split = []
                 for item in statement:
                     addition = [item, " / "] if statement[-1] != item else [item]
@@ -98,6 +157,9 @@ class ArgumentParser(argparse.ArgumentParser):
                 blocks.append(split)
                 blocks.append([''])
 
+            # index of the last content block (before the trailing empty one)
+            suffix_block_idx = len(blocks) - 2 if extra_items and len(blocks) >= 2 else None
+
             for i in range(0, len(blocks)):
                 block = blocks[i]
                 if atty:
@@ -105,14 +167,24 @@ class ArgumentParser(argparse.ArgumentParser):
                 else:
                     pass
 
-                block.insert(0, '   ')
+                if len(block) > 1:
+                    block.insert(0, '   ')
+
+                # build suffix with artifact names colored, surrounding text plain
+                if i == suffix_block_idx:
+                    if atty:
+                        colored = [fg('red') + item + attr('reset') for item in extra_items]
+                    else:
+                        colored = extra_items
+                    block.append(f' (can also {extra_verb} {" / ".join(colored)})')
 
                 blocks[i] = block
 
-            if atty:
-                blocks.insert(0, attr('bold') + header + attr('reset'))
-            else:
-                blocks.insert(0, header)
+            if header:
+                if atty:
+                    blocks.insert(0, attr('bold') + header + attr('reset'))
+                else:
+                    blocks.insert(0, header)
 
             blocks.insert(1, "")
 
@@ -121,8 +193,8 @@ class ArgumentParser(argparse.ArgumentParser):
             return '\n'.join(blocks)
 
 
-        requires_and_provides_statements.append(get_block(requires, """🧀 Can consume: """))
-        requires_and_provides_statements.append(get_block(provides, """🍕 Can provide: """))
+        requires_and_provides_statements.append(get_block(requires, """🧀 Requires:""", extra_items=can_use, extra_verb='use'))
+        requires_and_provides_statements.append(get_block(provides, """🍕 Provides:""", extra_items=can_provide, extra_verb='generate'))
 
         return '\n' + '\n'.join(requires_and_provides_statements)
 
@@ -137,8 +209,15 @@ class ArgumentParser(argparse.ArgumentParser):
         into a single output.
         """
 
-        # we get our formatters here, fill them up down bleow, and finally render them at the end:
-        usage_formatter = argparse.ArgumentDefaultsHelpFormatter(self.prog)
+        RichHelpFormatter.styles["argparse.text"] = "italic"
+        RichHelpFormatter.group_name_formatter = str.upper
+
+        # we get our formatters here, fill them up down below, and finally render them at the end.
+        if atty:
+            usage_formatter = RichHelpFormatter(self.prog)
+        else:
+            usage_formatter = argparse.ArgumentDefaultsHelpFormatter(self.prog)
+
         description_formatter = argparse.RawDescriptionHelpFormatter(self.prog)
         epilog_formatter = argparse.RawDescriptionHelpFormatter(prog=self.prog)
         separator_formatter = argparse.RawDescriptionHelpFormatter(prog=self.prog)
@@ -148,11 +227,7 @@ class ArgumentParser(argparse.ArgumentParser):
 
         # positionals, optionals and user-defined groups
         for action_group in self._action_groups:
-            if atty:
-                section_title = action_group.title + ' ' * (80 - len(action_group.title) if len(action_group.title) < 80 else 0)
-                section_header = bg(250) + fg(236) + attr('bold') + section_title + attr('reset')
-            else:
-                section_header = action_group.title
+            section_header = action_group.title
 
             usage_formatter.start_section(section_header)
             usage_formatter.add_text(action_group.description)
@@ -187,7 +262,7 @@ class ArgumentParser(argparse.ArgumentParser):
     def sanity_check(self, args):
         """Simple sanity checks for global arguments"""
 
-        # make sure num threads are not 0 or negative. 
+        # make sure num threads are not 0 or negative.
         if args and 'num_threads' in args:
             try:
                 args.num_threads = int(args.num_threads)
@@ -211,6 +286,15 @@ class ArgumentParser(argparse.ArgumentParser):
         args, unknown = parser.parse_known_args()
 
         self.sanity_check(args)
+
+        # A little historical luggage. We used to have the flag `--include-stray-KOs` in
+        # metabolism framework associated programs such as `anvi-estimate-metabolism` or
+        # `anvi-run-kegg-kofams`. Versions of these programs with this flag ended up in
+        # various publications already, but in the meantime we realized that `--include-nt-KOs`
+        # was a better name for this flag. So, here we are implementing a solution for backwards
+        # compatibility.
+        if '--include-stray-KOs' in unknown:
+            args.include_nt_KOs = True
 
         if auto_fill_anvio_dbs:
             if anvio.DEBUG_AUTO_FILL_ANVIO_DBS:
@@ -376,6 +460,23 @@ class PopulateAnvioDBArgs(FindAnvioDBs):
             return self.__args_failed('pan_db', 'None around :/')
 
 
+    def fill_in_pan_graph_db(self):
+        if 'pan_graph_db' not in self.args:
+            return
+
+        FindAnvioDBs.__init__(self, run=self.run, progress=self.progress) if not self.anvio_dbs_found else None
+        if 'pan-graph' not in self.anvio_dbs:
+            return self.__args_failed.append(('pan_graph_db', 'No pan-graph databases around :/'))
+
+        pan_graph_dbs = self.anvio_dbs['pan-graph']
+
+        if len(pan_graph_dbs):
+            self.set_arg('pan_graph_db', pan_graph_dbs[0].path)
+            self.fill_in_genomes_storage_db(db_hash=pan_graph_dbs[0].hash)
+        else:
+            return self.__args_failed('pan_graph_db', 'None around :/')
+
+
     def get_updated_args(self):
         if anvio.DEBUG_AUTO_FILL_ANVIO_DBS:
             self.run.warning(None, header="ANVI'O DBs FOUND", lc="yellow")
@@ -390,6 +491,8 @@ class PopulateAnvioDBArgs(FindAnvioDBs):
             self.fill_in_profile_db()
         elif 'pan_db' in self.args and not self.args.pan_db:
             self.fill_in_pan_db()
+        elif 'pan_graph_db' in self.args and not self.args.pan_graph_db:
+            self.fill_in_pan_graph_db()
 
         if len(self.__args_set):
             self.run.warning(None, header=f"ANVI'O FILLED IN THE {len(self.__args_set)} {P('ARG', len(self.__args_set), alt='ARGS')} BELOW AUTOMATICALLY", lc='yellow')
@@ -402,5 +505,3 @@ class PopulateAnvioDBArgs(FindAnvioDBs):
                 self.run.info(variable, reason, nl_after= (1 if (variable, reason) == self.__args_failed[-1] else 0), lc="yellow")
 
         return self.args
-
-

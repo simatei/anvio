@@ -1,4 +1,3 @@
-# coding: utf-8
 """Interface to eggnog-mapper (https://github.com/jhcepas/eggnog-mapper)."""
 
 import os
@@ -11,14 +10,12 @@ import anvio.utils as utils
 import anvio.dbops as dbops
 import anvio.terminal as terminal
 import anvio.filesnpaths as filesnpaths
-import anvio.cogs as cogs
 
 from anvio.errors import ConfigError
 from anvio.tables.genefunctions import TableForGeneFunctions
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -52,25 +49,18 @@ class EggNOGMapper:
        """
 
     def __init__(self, args, database='bact', executable = 'emapper.py', usemem=True, use_version=None, progress=progress, run=run):
+        self.args = args
         self.executable = executable
+
         self.progress = progress
         self.run = run
 
-        A = lambda x: args.__dict__[x] if x in args.__dict__ else None
+        A = lambda x: args.__dict__[x] if args and x in args.__dict__ else None
         self.contigs_db_path = A('contigs_db')
         self.num_threads = A('num_threads')
         self.annotation = A('annotation')
         self.use_version = use_version
         self.usemem = usemem
-
-        self.COGs_data = cogs.COGsData(args)
-
-        if not self.COGs_data.initialized:
-            raise ConfigError("It seems you don't have your COG data set up on this system. Unfortunately EggNOGmapper class "
-                               "depends on it, so this is the end of the road for you. If you set up your COG directory to "
-                               "a specific path, you can use `--cog-data-dir` parameter to show anvi'o where it is. If you "
-                               "never set up one, then maybe it is time for you to take a look at the program "
-                               "`anvi-setup-ncbi-cogs`.")
 
         try:
             self.num_threads = int(self.num_threads) if self.num_threads else None
@@ -103,24 +93,16 @@ class EggNOGMapper:
                                   '2.0.1': self.__parser_3,
                                   '2.0.5': self.__parser_4,
                                   '2.1.4': self.__parser_5,
-                                  '2.1.6': self.__parser_5}
-
-        self.check_version()
-
-        if not self.num_threads:
-            try:
-                run.warning("You have not set the number of threads, and the default is whatever the default is for eggnog-mapper. You "
-                            "may really want to change that since if you have a large number of genes to annotate, this may take a very "
-                            "long time. If you don't want to see this message again, just set the number of threads you want eggnog-mapper "
-                            "to use explicitly. You can press CTRL + C to cancel this run, or simply do nothing since your operation "
-                            "will contine in probably like 2 seconds or less ... depending how fast you read.")
-                time.sleep(25)
-            except KeyboardInterrupt:
-                sys.exit()
+                                  '2.1.6': self.__parser_5,
+                                  '2.1.8': self.__parser_5,
+                                  '2.1.9': self.__parser_5}
 
 
     def check_version(self):
         """checks the installed version of eggnog-mapper, sets the parser"""
+
+        if not self.args:
+            return
 
         if self.annotation and not self.use_version:
             raise ConfigError("You must provide a version number to use if you have your own annotations.")
@@ -139,13 +121,13 @@ class EggNOGMapper:
 
         if version_to_use not in self.available_parsers:
             if self.annotation:
-                raise ConfigError("Anvi'o does not know about the version you requested. Here are the ones available: %s" % \
+                raise ConfigError("Anvi'o does not know about the version you requested. Here are the ones available: %s" %
                                                         (', '.join(list(self.available_parsers.keys()))))
             else:
                 raise ConfigError("Bad news :( This version of anvi'o does not have a parser for the eggnog-mapper installed "
                                    "on your system. This is the version you have on your system (if this looks totally alien "
                                    "to you it may indicate another problem, in which case consider writing to anvi'o developers): "
-                                   "%s. For your reference, these are the versions anvi'o knows what to do with: %s" % \
+                                   "%s. For your reference, these are the versions anvi'o knows what to do with: %s" %
                                                         (version_to_use, ', '.join(list(self.available_parsers.keys()))))
 
         self.version_to_use = version_to_use
@@ -172,7 +154,7 @@ class EggNOGMapper:
             gene_callers_id = int(fields[0][len(self.gene_caller_id_prefix):])
         except:
             raise ConfigError("At least one gene caller id in this annotation file (%s) does not look like how anvi'o likes its gene calls. "
-                              "Hint: what should remain after removing gene caller id prefix (%s) should be an integer value." %\
+                              "Hint: what should remain after removing gene caller id prefix (%s) should be an integer value." %
                                                 (fields[0], self.gene_caller_id_prefix))
 
         return gene_callers_id
@@ -369,9 +351,11 @@ class EggNOGMapper:
     def populate_annotations_dict(self, annotations_file_path):
         filesnpaths.is_file_exists(annotations_file_path)
 
+        self.check_version()
+
         num_entries_processed = 0
         self.progress.new('Parsing the annotations file')
-        for line in open(annotations_file_path, 'rU').readlines():
+        for line in open(annotations_file_path, 'r').readlines():
             if line.startswith('#') or line == '\n':
                 continue
 
@@ -390,6 +374,18 @@ class EggNOGMapper:
         Which involves exporting amino acid sequences for gene calls, running emapper.py on them,\
         parsing the output, and storing the results in the contigs database.
         """
+
+        # check number of threads first.
+        if not self.num_threads:
+            try:
+                run.warning("You have not set the number of threads, and the default is whatever the default is for eggnog-mapper. You "
+                            "may really want to change that since if you have a large number of genes to annotate, this may take a very "
+                            "long time. If you don't want to see this message again, just set the number of threads you want eggnog-mapper "
+                            "to use explicitly. You can press CTRL + C to cancel this run, or simply do nothing since your operation "
+                            "will contine in probably like 10 seconds or less ... depending how fast you read.")
+                time.sleep(25)
+            except KeyboardInterrupt:
+                sys.exit()
 
         if not self.contigs_db_path:
             raise ConfigError("EggNOGMapper::process() is speaking: you can't really call this function if you inherited "
@@ -457,4 +453,3 @@ class EggNOGMapper:
 
         # alright. store annotations into the database
         self.store_annotations_in_db(drop_previous_annotations=drop_previous_annotations)
-

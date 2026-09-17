@@ -1,5 +1,3 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 """Module to make sense of samples information and samples order input"""
 
 import os
@@ -11,8 +9,7 @@ import anvio.filesnpaths as filesnpaths
 from anvio.errors import SamplesError
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __maintainer__ = "A. Murat Eren"
@@ -50,7 +47,7 @@ class SamplesInformation:
         self.sample_names_in_samples_information_file = filesnpaths.is_proper_samples_information_file(samples_information_path)
 
         self.samples_information_dict, self.aliases_to_attributes_dict = self.convert_samples_information_dict(utils.get_TAB_delimited_file_as_dictionary(samples_information_path))
-        self.samples_information_default_layer_order = open(samples_information_path, 'rU').readline().strip().split('\t')[1:]
+        self.samples_information_default_layer_order = open(samples_information_path, 'r').readline().strip().split('\t')[1:]
 
         self.run.info('Samples information', 'Loaded for %d samples' % len(self.samples_information_dict), quiet=self.quiet)
 
@@ -122,7 +119,7 @@ class SamplesInformation:
 
         filesnpaths.is_file_plain_text(single_order_path)
 
-        single_order_file_content = [l.strip('\n') for l in open(single_order_path, 'rU').readlines()]
+        single_order_file_content = [l.strip('\n') for l in open(single_order_path, 'r').readlines()]
 
         if len(single_order_file_content) != 1:
             raise SamplesError("The single order file should contain a single line of information. It can't have nothing,\
@@ -183,8 +180,8 @@ class SamplesInformation:
             except:
                 return v
 
-        for sample_attribute_tuples in [[(F(self.samples_information_dict[sample][attribute]), sample, attribute) \
-                                            for sample in self.samples_information_dict] \
+        for sample_attribute_tuples in [[(F(self.samples_information_dict[sample][attribute]), sample, attribute)
+                                            for sample in self.samples_information_dict]
                                             for attribute in self.aliases_to_attributes_dict]:
             # skip bar charts:
             if ';' in str(sample_attribute_tuples[0][0]):
@@ -224,7 +221,7 @@ class SamplesInformation:
             if sorted(self.sample_names_in_samples_information_file) != sorted(self.sample_names_in_samples_order_file):
                 raise SamplesError('OK. Samples described in the information file and order file are not identical :/ '
                                     'Here are the %d sample names in the information file: "%s", versus the %d sample '
-                                    'names in the orders file: "%s". And here is the difference: "%s".'\
+                                    'names in the orders file: "%s". And here is the difference: "%s".'
                                                             % (len(self.sample_names_in_samples_information_file),
                                                                self.sample_names_in_samples_information_file,
                                                                len(self.sample_names_in_samples_order_file),

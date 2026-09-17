@@ -1,5 +1,3 @@
-# -*- coding: utf-8 -*-
-# pylint: disable=line-too-long
 
 import os
 import sys
@@ -11,8 +9,7 @@ from collections import Counter
 
 import anvio
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __maintainer__ = "A. Murat Eren"
@@ -43,28 +40,29 @@ clustering_configs_dir = os.path.join(os.path.dirname(anvio.__file__), 'data/clu
 clustering_configs = {}
 
 default_scgs_taxonomy_data_dir = os.path.join(os.path.dirname(anvio.__file__), 'data/misc/SCG_TAXONOMY')
-default_scgs_for_taxonomy = ['Ribosomal_S2',
-                             'Ribosomal_S3_C',
-                             'Ribosomal_S6',
-                             'Ribosomal_S7',
-                             'Ribosomal_S8',
-                             'Ribosomal_S9',
-                             'Ribosomal_S11',
-                             'Ribosomal_S20p',
-                             'Ribosomal_L1',
-                             'Ribosomal_L2',
-                             'Ribosomal_L3',
-                             'Ribosomal_L4',
-                             'Ribosomal_L6',
-                             'Ribosomal_L9_C',
+default_scgs_for_taxonomy = ['Ribosomal_L1',
                              'Ribosomal_L13',
+                             'Ribosomal_L14',
                              'Ribosomal_L16',
                              'Ribosomal_L17',
+                             'Ribosomal_L19',
+                             'Ribosomal_L2',
                              'Ribosomal_L20',
                              'Ribosomal_L21p',
                              'Ribosomal_L22',
-                             'ribosomal_L24',
-                             'Ribosomal_L27A']
+                             'Ribosomal_L27A',
+                             'Ribosomal_L3',
+                             'Ribosomal_L4',
+                             'Ribosomal_L5',
+                             'Ribosomal_S11',
+                             'Ribosomal_S15',
+                             'Ribosomal_S16',
+                             'Ribosomal_S2',
+                             'Ribosomal_S6',
+                             'Ribosomal_S7',
+                             'Ribosomal_S8',
+                             'Ribosomal_S9']
+
 default_hmm_source_for_scg_taxonomy = set(["Bacteria_71"])
 
 default_trna_taxonomy_data_dir = os.path.join(os.path.dirname(anvio.__file__), 'data/misc/TRNA_TAXONOMY')
@@ -114,7 +112,8 @@ merged_default = "tnf-cov"
 pan_default = "presence-absence"
 trnaseq_default = "cov"
 
-default_gene_caller = "prodigal"
+legacy_default_gene_caller = "prodigal"
+default_gene_callers = ['pyrodigal-gv', legacy_default_gene_caller]
 
 # see https://github.com/merenlab/anvio/issues/1358
 gene_call_types = {'CODING': 1,
@@ -164,8 +163,10 @@ fetch_filters = {None                 : None,
                  'proper-pairs'       : lambda x: not x.mate_is_unmapped,
                  'double-forwards'    : lambda x: x.is_paired and not x.is_reverse and not x.mate_is_reverse and not x.mate_is_unmapped and x.reference_name == x.next_reference_name,
                  'double-reverses'    : lambda x: x.is_paired and x.is_reverse and x.mate_is_reverse and not x.mate_is_unmapped and x.reference_name == x.next_reference_name,
-                 'inversions'         : lambda x: (x.is_paired and not x.is_reverse and not x.mate_is_reverse and not x.mate_is_unmapped and x.reference_name == x.next_reference_name and (abs(x.tlen) < 2000)) or \
+                 'inversions'         : lambda x: (x.is_paired and not x.is_reverse and not x.mate_is_reverse and not x.mate_is_unmapped and x.reference_name == x.next_reference_name and (abs(x.tlen) < 2000)) or
                                                   (x.is_paired and x.is_reverse and x.mate_is_reverse and not x.mate_is_unmapped and x.reference_name == x.next_reference_name and (abs(x.tlen) < 2000)),
+                 'distant-inversions'  : lambda x: (x.is_paired and not x.is_reverse and not x.mate_is_reverse and not x.mate_is_unmapped and x.reference_name == x.next_reference_name) or
+                                                  (x.is_paired and x.is_reverse and x.mate_is_reverse and not x.mate_is_unmapped and x.reference_name == x.next_reference_name),
                  'single-mapped-reads': lambda x: x.mate_is_unmapped,
                  'distant-pairs-1K'   : lambda x: x.is_paired and not x.mate_is_unmapped and abs(x.tlen) > 1000}
 
@@ -226,7 +227,7 @@ for run_type, default_config in [('single', single_default),
               f"       If you are a developer and getting this error, please make sure the file \n"
               f"       is in anvi'o distribution. If you are a user and getting this error, it \n"
               f"       something went terribly wrong with your installation :(\n")
-        sys.exit()
+        sys.exit(1)
 
 for dir in [d.strip('/').split('/')[-1] for d in glob.glob(os.path.join(clustering_configs_dir, '*/'))]:
     clustering_configs[dir] = {}
@@ -350,7 +351,19 @@ AA_to_single_letter_code = Counter({'Ala': 'A', 'Arg': 'R', 'Asn': 'N', 'Asp': '
                                     'Ser': 'S', 'Thr': 'T', 'Trp': 'W', 'Tyr': 'Y',
                                     'Val': 'V'})
 
+AA_to_full_name = Counter({'Ala': 'Alanine', 'Arg': 'Arginine', 'Asn': 'Asparagine', 'Asp': 'Aspartate',
+                                    'Cys': 'Cysteine', 'Gln': 'Glutamine', 'Glu': 'Glutamic Acid', 'Gly': 'Glycine',
+                                    'His': 'Histidine', 'Ile': 'Isoleucine', 'Leu': 'Leucine', 'Lys': 'Lysine',
+                                    'Met': 'Methionine', 'Phe': 'Phenylalanine', 'Pro': 'Proline',
+                                    'Ser': 'Serine', 'Thr': 'Threonine', 'Trp': 'Tryptophan', 'Tyr': 'Tyrosine',
+                                    'Val': 'Valine'})
+
 amino_acids = sorted(list(AA_to_single_letter_code.keys()))
+amino_acids_long = sorted(list(AA_to_full_name.values()))
+
+decoded_AA_types = list(amino_acids) + ['fMet', 'iMet', 'Ile2', 'SeC', 'Sup']
+decoded_AA_types.remove('STP')
+decoded_AA_types.sort()
 
 # Standard genetic code (translation table 1 at the following link)
 # https://www.ncbi.nlm.nih.gov/Taxonomy/Utils/wprintgc.cgi?chapter=cgencodes
@@ -387,6 +400,23 @@ anticodon_to_AA = Counter({'AAA': 'Phe', 'AAC': 'Val', 'AAG': 'Leu', 'AAT': 'Ile
                            'TCA': 'STP', 'TCC': 'Gly', 'TCG': 'Arg', 'TCT': 'Arg',
                            'TGA': 'Ser', 'TGC': 'Ala', 'TGG': 'Pro', 'TGT': 'Thr',
                            'TTA': 'STP', 'TTC': 'Glu', 'TTG': 'Gln', 'TTT': 'Lys'})
+
+anticodon_to_decoded_AA_types = Counter({'AAA': ['Phe'], 'AAC': ['Val'], 'AAG': ['Leu'], 'AAT': ['Ile'],
+                                         'ACA': ['Cys'], 'ACC': ['Gly'], 'ACG': ['Arg'], 'ACT': ['Ser'],
+                                         'AGA': ['Ser'], 'AGC': ['Ala'], 'AGG': ['Pro'], 'AGT': ['Thr'],
+                                         'ATA': ['Tyr'], 'ATC': ['Asp'], 'ATG': ['His'], 'ATT': ['Asn'],
+                                         'CAA': ['Leu'], 'CAC': ['Val'], 'CAG': ['Leu'], 'CAT': ['Met', 'iMet', 'fMet', 'Ile2'],
+                                         'CCA': ['Trp'], 'CCC': ['Gly'], 'CCG': ['Arg'], 'CCT': ['Arg'],
+                                         'CGA': ['Ser'], 'CGC': ['Ala'], 'CGG': ['Pro'], 'CGT': ['Thr'],
+                                         'CTA': ['Sup'], 'CTC': ['Glu'], 'CTG': ['Gln'], 'CTT': ['Lys'],
+                                         'GAA': ['Phe'], 'GAC': ['Val'], 'GAG': ['Leu'], 'GAT': ['Ile'],
+                                         'GCA': ['Cys'], 'GCC': ['Gly'], 'GCG': ['Arg'], 'GCT': ['Ser'],
+                                         'GGA': ['Ser'], 'GGC': ['Ala'], 'GGG': ['Pro'], 'GGT': ['Thr'],
+                                         'GTA': ['Tyr'], 'GTC': ['Asp'], 'GTG': ['His'], 'GTT': ['Asn'],
+                                         'TAA': ['Leu'], 'TAC': ['Val'], 'TAG': ['Leu'], 'TAT': ['Ile'],
+                                         'TCA': ['SeC', 'Sup'], 'TCC': ['Gly'], 'TCG': ['Arg'], 'TCT': ['Arg'],
+                                         'TGA': ['Ser'], 'TGC': ['Ala'], 'TGG': ['Pro'], 'TGT': ['Thr'],
+                                         'TTA': ['Sup'], 'TTC': ['Glu'], 'TTG': ['Gln'], 'TTT': ['Lys']})
 
 codon_to_codon_RC = Counter({'AAA': 'TTT', 'AAC': 'GTT', 'AAG': 'CTT', 'AAT': 'ATT',
                              'ACA': 'TGT', 'ACC': 'GGT', 'ACG': 'CGT', 'ACT': 'AGT',
@@ -701,3 +731,14 @@ ribosomal_protein_kofams = [
 
 # anvi'o news stuff
 anvio_news_url = "https://raw.githubusercontent.com/merenlab/anvio/master/NEWS.md"
+
+# Default window sizing for the Distribution of Coverage (DisCov) metric.
+# These are shared by any program that computes DisCov (anvi-profile-blitz, anvi-summarize, etc.)
+# and apply when the user has not specified any window length parameters.
+# Bin/genome-level stats use a fixed window so that very large concatenated sequences do not
+# produce windows too large to be informative.
+# Contig-level stats use a percentage-based window to adapt to the wide size distribution of
+# individual contigs, with a floor to prevent degenerate windows on very short contigs.
+discov_default_bin_window_length = 1000      # fixed bp window for bin/genome-level DisCov
+discov_default_contig_window_percentage = 1  # 1% of contig length for contig-level DisCov
+discov_default_contig_min_window_length = 300  # minimum window length for contig percentage mode

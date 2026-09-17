@@ -1,4 +1,3 @@
-# -*- coding: utf-8
 # pylint: disable=line-too-long
 """Tests for Palindromes"""
 
@@ -8,8 +7,7 @@ from anvio.sequencefeatures import Palindromes
 import unittest
 import argparse
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2019, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -287,7 +285,7 @@ class TestFindPalindrome(unittest.TestCase):
 
     def test_split(self):
         pal_for = 'AACTGGAGCTCGAACTG'
-        #          |||||||| |||||||| 
+        #          |||||||| ||||||||
         pal_rev = 'AACTGGAGGTCGAACTG'
         pal_rev = anvio.utils.rev_comp(pal_rev)
 

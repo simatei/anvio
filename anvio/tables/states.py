@@ -1,5 +1,3 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 
 import datetime
 
@@ -13,8 +11,7 @@ from anvio.tables.tableops import Table
 
 from anvio.errors import ConfigError
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -33,8 +30,8 @@ class TablesForStates(Table):
         self.db_path = db_path
         self.states = {}
 
-        if utils.get_db_type(self.db_path) not in ['profile', 'pan', 'structure', 'genes']:
-            raise ConfigError("Your database '%s' does not seem to have states table, which anvi'o tries to access.")
+        if utils.get_db_type(self.db_path) not in ['profile', 'pan', 'pan-graph', 'structure', 'genes']:
+            raise ConfigError(f"Your database '{self.db_path}' does not seem to have states table, which anvi'o tries to access.")
 
         Table.__init__(self, self.db_path, utils.get_required_version_for_db(db_path), run, progress)
 

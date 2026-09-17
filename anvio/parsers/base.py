@@ -1,4 +1,3 @@
-# -*- coding: utf-8
 """
     Base class for parsers to take care of the boring stuff.
 """
@@ -14,8 +13,7 @@ from anvio.utils import get_TAB_delimited_file_as_dictionary as get_dict
 from anvio.utils import get_FASTA_file_as_dictionary as get_dict_f
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = "1.0.0"
@@ -53,7 +51,7 @@ class Parser(object):
                                    "don't know how to generate them" % (self.annotation_source,
                                                                         ', '.join(list(self.files_expected.values()))))
 
-            raise ConfigError("%s parser requires %d files (%s). %s missing from your input: %s"\
+            raise ConfigError("%s parser requires %d files (%s). %s missing from your input: %s"
                                      % (self.annotation_source,
                                         len(self.files_expected),
                                         ', '.join(list(self.files_expected.values())),
@@ -101,7 +99,7 @@ class Parser(object):
                                 "even know what file it is. But in general this error occurs when the mapping function "
                                 "does not find what its looking for in a line. For instance, a value that was supposed to "
                                 "be an integer ends up being actually a piece of text or something. Well. Here are the "
-                                "line numbers if you care and can make sense of this information: %s" % \
+                                "line numbers if you care and can make sense of this information: %s" %
                                                         (self.annotation_source, len(failed_lines), failed_lines_text))
 
 

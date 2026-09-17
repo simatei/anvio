@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8
 """
 Classes to use local databases for tRNA taxonomy to affiliate tRNA seqeunces in anvi'o
 databases with taxon names.
@@ -24,8 +23,7 @@ from anvio.taxonomyops import AccessionIdToTaxonomy
 from anvio.taxonomyops import TaxonomyEstimatorSingle
 from anvio.taxonomyops import PopulateContigsDatabaseWithTaxonomy
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
 __maintainer__ = "A. Murat Eren"
@@ -146,6 +144,32 @@ class SanityCheck(object):
             filesnpaths.is_output_file_writable(self.per_anticodon_output_file) if self.per_anticodon_output_file else None
 
             ###########################################################
+            # tree output, which is relevant to both estimator classes
+            ###########################################################
+            if self.__class__.__name__ in ['TRNATaxonomyEstimatorSingle', 'TRNATaxonomyEstimatorMulti']:
+                if self.tree_output_level and not self.tree_output:
+                    raise ConfigError(f"You asked anvi'o to not show anything deeper than '{self.tree_output_level}' in the tree "
+                                      f"output, but you didn't actually ask for a tree output :/ Perhaps you meant to add the "
+                                      f"flag `--tree-output` to your command? Or perhaps you were looking for the parameter "
+                                      f"`--taxonomic-level`, which is a completely different thing?")
+
+                if self.tree_output_level and self.tree_output_level not in constants.levels_of_taxonomy:
+                    raise ConfigError(f"The taxonomic level '{self.tree_output_level}' is not a level anvi'o knows about. Here is the "
+                                      f"list of taxonomic levels anvi'o recognizes: {', '.join(constants.levels_of_taxonomy)}.")
+
+                if self.tree_output and anvio.QUIET:
+                    raise ConfigError("You asked anvi'o for a tree output, and then you asked it to be quiet. But the tree is the "
+                                      "only thing `--tree-output` produces, so these two flags together mean 'please do all this "
+                                      "work and then show me nothing', which anvi'o refuses to believe is what you meant. Please "
+                                      "remove one of them and try again (and if you were after a file rather than a display, the "
+                                      "parameter you want is `--output-file`).")
+
+                if self.tree_output and anvio.AS_MARKDOWN:
+                    raise ConfigError("The flag `--as-markdown` will not do anything good to a tree since the characters anvi'o "
+                                      "uses to draw one do not survive markdown rendering :/ Please pick either `--tree-output` "
+                                      "or `--as-markdown`.")
+
+            ###########################################################
             # PopulateContigsDatabaseWithTRNATaxonomy
             ###########################################################
             if self.__class__.__name__ in ['PopulateContigsDatabaseWithTRNATaxonomy']:
@@ -235,7 +259,7 @@ class SanityCheck(object):
 
                 if self.anticodon_for_metagenome_mode and self.anticodon_for_metagenome_mode not in self.ctx.anticodons:
                     raise ConfigError("We understand that you wish to work with '%s' to study the taxonomic make up of your contigs "
-                                      "database in metagenome mode. But then anvi'o doesn't recognize this. Here is a list for you to choose from: '%s'." \
+                                      "database in metagenome mode. But then anvi'o doesn't recognize this. Here is a list for you to choose from: '%s'."
                                                             % (self.anticodon_for_metagenome_mode, ', '.join(self.ctx.anticodons.keys())))
 
                 if self.compute_anticodon_coverages and not self.profile_db_path:
@@ -313,6 +337,7 @@ class TRNATaxonomyArgs(object):
         A = lambda x: args.__dict__[x] if x in args.__dict__ else None
         self.output_file_path = A('output_file')
         self.fasta_file_path = A('fasta_file')
+        self.sequences_file_path_prefix = A('report_trna_sequences_file_prefix')
         self.sequence = A('dna_sequence')
         self.per_anticodon_output_file = A('per_anticodon_output_file')
         self.all_hits_output_file_path = A('all_hits_output_file')
@@ -327,15 +352,23 @@ class TRNATaxonomyArgs(object):
         self.user_taxonomic_level = A('taxonomic_level')
         self.matrix_format = A('matrix_format')
         self.raw_output = A('raw_output')
+        self.tree_output = A('tree_output')
+        self.tree_output_level = A('tree_output_level')
 
         if format_args_for_single_estimator:
             # so you're here to get an args instance to fool a single estimator class.
             # very cute. we shall make that happen.
             self.metagenomes = None
             self.output_file_path = None
+            self.sequences_file_path_prefix = None
             self.output_file_prefix = None
             self.matrix_format = None
             self.raw_output = None
+
+            # NOTE: both of these must be nullified together, otherwise the sanity check that makes
+            # sure `--tree-output-level` is not used without `--tree-output` will complain.
+            self.tree_output = None
+            self.tree_output_level = None
 
         self.skip_sanity_check = A('skip_sanity_check')
 
@@ -351,7 +384,15 @@ class TRNATaxonomyEstimatorMulti(TRNATaxonomyArgs, SanityCheck):
         # update your self args
         TRNATaxonomyArgs.__init__(self, self.args)
 
-        # set your context
+        A = lambda x: args.__dict__[x] if x in args.__dict__ else None
+        self.tRNA_taxonomy_data_dir = A('trna_taxonomy_data_dir')
+
+        global ctx
+
+        # if the user has specified a taxonomy data directory, we need to create a new context
+        if self.tRNA_taxonomy_data_dir:
+            ctx = TRNATaxonomyContext(trna_taxonomy_data_dir=self.tRNA_taxonomy_data_dir)
+
         self.ctx = ctx
 
         # intiate sanity check
@@ -370,8 +411,15 @@ class TRNATaxonomyEstimatorSingle(TRNATaxonomyArgs, SanityCheck, TaxonomyEstimat
         self.collection_name = A('collection_name')
         self.update_profile_db_with_taxonomy = A('update_profile_db_with_taxonomy')
         self.bin_id = A('bin_id')
+        self.tRNA_taxonomy_data_dir = A('trna_taxonomy_data_dir')
 
         TRNATaxonomyArgs.__init__(self, self.args)
+
+        global ctx
+
+        # if the user has specified a taxonomy data directory, we need to create a new context
+        if self.tRNA_taxonomy_data_dir:
+            ctx = TRNATaxonomyContext(trna_taxonomy_data_dir=self.tRNA_taxonomy_data_dir)
 
         self.ctx = ctx
 
@@ -393,6 +441,28 @@ class SetupLocalTRNATaxonomyData(TRNATaxonomyArgs, SanityCheck):
         A = lambda x: args.__dict__[x] if x in args.__dict__ else None
         self.redo_databases = A("redo_databases")
         self.num_threads = A('num_threads')
+        self.tRNA_taxonomy_data_dir = A('trna_taxonomy_data_dir')
+
+        global ctx
+
+        # if the user has specified a taxonomy data directory, we need to create a new context
+        if self.tRNA_taxonomy_data_dir:
+            # since this is the first time we're dealing with this path, we will have to do a few
+            # things to make sure it will work smoothly. the first step is to make sure it exists,
+            # and the user has write access to it
+            filesnpaths.gen_output_directory(self.tRNA_taxonomy_data_dir, delete_if_exists=False)
+
+            # then, we will have to copy all relevant files from the anvi'o source directory to
+            # the new setup database
+            shutil.copy(ctx.accession_to_taxonomy_file_path, self.tRNA_taxonomy_data_dir)
+            shutil.copy(ctx.database_version_file_path, self.tRNA_taxonomy_data_dir)
+
+            sdb_dir = os.path.join(self.tRNA_taxonomy_data_dir, 'ANTICODON_SEARCH_DATABASES')
+            filesnpaths.gen_output_directory(sdb_dir, delete_if_exists=False)
+            [shutil.copy(f, sdb_dir) for f in glob.glob(os.path.join(ctx.search_databases_dir_path, '*.gz'))]
+
+            # now all files are in place, we will re-initialize the context with the right user defined path
+            ctx = TRNATaxonomyContext(trna_taxonomy_data_dir=self.tRNA_taxonomy_data_dir)
 
         self.ctx = ctx
 
@@ -528,6 +598,13 @@ class PopulateContigsDatabaseWithTRNATaxonomy(TRNATaxonomyArgs, SanityCheck, Pop
         self.contigs_db_path = A('contigs_db')
         self.num_parallel_processes = int(A('num_parallel_processes')) if A('num_parallel_processes') else 1
         self.num_threads = int(A('num_threads')) if A('num_threads') else 1
+        self.tRNA_taxonomy_data_dir = A('trna_taxonomy_data_dir')
+
+        global ctx
+
+        # if the user has specified a taxonomy data directory, we need to create a new context
+        if self.tRNA_taxonomy_data_dir:
+            ctx = TRNATaxonomyContext(trna_taxonomy_data_dir=self.tRNA_taxonomy_data_dir)
 
         self.ctx = ctx
 

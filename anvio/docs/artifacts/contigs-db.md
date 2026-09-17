@@ -33,6 +33,14 @@ Other programs you can run to populate a contigs database with functions include
 
 * %(anvi-run-kegg-kofams)s (which annotates the genes in the database with the KEGG KOfam database)
 
+### The identity of a contigs database
+
+Every contigs database carries a hash value in its `self` table under the key `contigs_db_hash`, which looks like this: `0a1b2c3d4e5f6789blah`. Every anvi'o database that is generated from a contigs database (such as a %(profile-db)s, a %(genes-db)s, or a %(structure-db)s) keeps a copy of this value so anvi'o can make sure you are not accidentally using them together with a contigs database they have nothing to do with.
+
+This hash is *deterministic*, since anvi'o computes it from the content as well as the structure of the database itself (i.e. the names and the sequences of its contigs, the split boundaries, the gene calls, etc). Which means running %(anvi-gen-contigs-database)s twice on the same %(contigs-fasta)s with the same parameters will give you two databases with the same hash. Thus, if you have accidentally delete a contigs database, regenerating it the very same way will make it compatible with the profile databases you had generated from the original one, and will contribute to %(contigs-db)s provenance. Conversely, anything that would invalidate those downstream databases (a different split length, a different gene caller, or of course different sequences) will change the hash, and anvi'o will tell you that your databases are not compatible.
+
+Things that are added to a contigs database after its creation, such as functional annotations, HMM hits, or taxonomy, do not change its hash, since none of them invalidate anything that is linked to it.
+
 ### Analysis on a populated contigs database
 
 Other essential programs that read from a contigs database and yield key information include %(anvi-estimate-genome-completeness)s, %(anvi-get-sequences-for-hmm-hits)s, and %(anvi-estimate-scg-taxonomy)s.
@@ -51,7 +59,7 @@ Since the anvi'o contigs database is a stand-alone SQLite database, it is access
 sqlite3 CONTIGS.db
 ```
 
-which would initiate the program to run queries on your contigs database, and welcome you with a new comand prompt in your terminal (you can quit the SQLite terminal to go back to your original terminal anytime by pressing `CTRL+D`):
+which would initiate the program to run queries on your contigs database, and welcome you with a new command prompt in your terminal (you can quit the SQLite terminal to go back to your original terminal anytime by pressing `CTRL+D`):
 
 ```
 SQLite version 3.31.1 2020-01-27 19:55:54
@@ -115,7 +123,7 @@ gene_level_taxonomy_source|centrifuge
 
 This example shows the contents of the `self` table, which is a special table that keep track of some meta information about the contigs database itself. If you compare this output to the output you get from the program %(anvi-db-info)s, you may feel like you have found a shortcut to see something very core about the philosophy behind anvi'o and how it works.
 
-This environment is extremely powerful to ask complex, creative, or unconventional questions to learn anything you may want to learn about your data, even if anvi'o is not ready to answer those questions for you. Here we can use a question that was asked on anvi'o Slack by an anvi'o user to demonstrate this:
+This environment is extremely powerful to ask complex, creative, or unconventional questions to learn anything you may want to learn about your data, even if anvi'o is not ready to answer those questions for you. Here we can use a question that was asked on anvi'o Discord by an anvi'o user to demonstrate this:
 
 > My contigs database includes contigs longer than 500 nts, how can I get summary statistics for my genes (such as the number of gene calls and the number of annotations per function annotation source) but **only for contigs that are longer than 10,000 nts**?
 
@@ -217,7 +225,7 @@ Or this,
 sqlite3 -column -header CONTIGS.db 'select source, count(*) from gene_functions group by source'
 ```
 
-to get a slighly fancier output:
+to get a slightly fancier output:
 
 ```
 source          count(*)
@@ -286,15 +294,17 @@ To get an output that can be pasted to markdown-aware editors such as GitHub, so
 |KOfam|14391|
 |Transfer_RNAs|323|
 
-[Learning SQL](https://www.w3schools.com/sql/sql_intro.asp) is not difficult, and one can practice their skills using their existing anvi'o databases. When there is a specific question, forming a meaningful SQL query takes only minutes. If you are not sure where to start or how to form an SQL query, you can always reach out to the community at the anvi'o Slack.
+[Learning SQL](https://www.w3schools.com/sql/sql_intro.asp) is not difficult, and one can practice their skills using their existing anvi'o databases. When there is a specific question, forming a meaningful SQL query takes only minutes. If you are not sure where to start or how to form an SQL query, you can always reach out to the community at the anvi'o Discord.
 
 ## For programmers
 
-It is also possible to use anvi'o as a Python library to work with anvi'o artifacts, including %(contigs-db)s. The purpose of this section is to list tips and use cases for programmers, and it is extended by questions we have received from the community. If you have a problem you wish to solve programmatically, but not sure how, please reach out to the community via anvi'o Slack or anvi'o GitHub.
+It is also possible to use anvi'o as a Python library to work with anvi'o artifacts, including %(contigs-db)s. The purpose of this section is to list tips and use cases for programmers, and it is extended by questions we have received from the community. If you have a problem you wish to solve programmatically, but not sure how, please reach out to the community via anvi'o Discord or anvi'o GitHub.
 
-### Get number of approximate number of genomes
+### Get approximate number of genomes
 
-You can get the number of genomes once %(anvi-run-hmms)s is run on an contigs database. Here are some examples:
+You can estimate the number of genomes once %(anvi-run-hmms)s is run on an contigs database.
+
+Here are some examples of how to do this programmatically (more info on how the estimates are calculated can be found [here](https://anvio.org/help/main/programs/anvi-display-contigs-stats/#how-do-we-predict-the-number-of-genomes)):
 
 ``` python
 from anvio.hmmops import NumGenomesEstimator

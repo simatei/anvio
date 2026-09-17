@@ -1,5 +1,3 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 """
     HMM related operations.
 """
@@ -25,9 +23,10 @@ P = terminal.pluralize
 
 
 class SequencesForHMMHits:
-    def __init__(self, contigs_db_path, sources=set([]), split_names_of_interest=set([]), init=True, run=run, progress=progress, bin_name=None):
+    def __init__(self, contigs_db_path, sources=set([]), split_names_of_interest=set([]), init=True, run=run, progress=progress, bin_name=None, defline_format=None, load_sequences=True):
         self.run = run
         self.progress = progress
+        self.load_sequences = load_sequences
 
         if not isinstance(sources, type(set([]))):
             raise ConfigError("'sources' variable has to be a set instance.")
@@ -44,6 +43,28 @@ class SequencesForHMMHits:
         self.aa_sequences = {}
         self.genes_in_contigs = {}
         self.splits_in_contigs = {}
+
+        self.defline_data_dict = {'gene_name': None,
+                                  'gene_callers_id': None,
+                                  'contig_name': None,
+                                  'gene_unique_id': None,
+                                  'bin_name': None,
+                                  'source': None,
+                                  'e_value': None,
+                                  'start': None,
+                                  'stop': None,
+                                  'length': None}
+
+
+        if defline_format:
+            self.defline_format = defline_format
+        else:
+            self.defline_format = ("{gene_name}___{gene_unique_id} bin_id:{bin_name}|source:{source}|"
+                                   "e_value:{e_value}|contig:{contig_name}|gene_callers_id:{gene_callers_id}|"
+                                   "start:{start}|stop:{stop}|length:{length}")
+
+        # an immediate check if the defline format is acceptable
+        utils.get_f_string_evaluated_by_dict(self.defline_format, self.defline_data_dict)
 
         if contigs_db_path:
             self.init_dicts(contigs_db_path, split_names_of_interest)
@@ -180,6 +201,17 @@ class SequencesForHMMHits:
             return
 
         gene_caller_ids_of_interest = set([e['gene_callers_id'] for e in self.hmm_hits.values()])
+
+        if not self.load_sequences:
+            self.progress.end()
+            contigs_db.disconnect()
+
+            self.run.warning("The programmer asked this class to be initiated without HMM hit sequences, and thus "
+                             "it is prematurely (but not dishonorably) returning what it knows about the HMM "
+                             "collections stored in {contigs_db_path}.")
+
+            return
+
         where_clause_for_genes = "gene_callers_id in (%s)" % ', '.join(['%d' % g for g in gene_caller_ids_of_interest])
 
         self.progress.update('Recovering split and contig names for %d genes' % (len(gene_caller_ids_of_interest)))
@@ -187,15 +219,15 @@ class SequencesForHMMHits:
 
         self.progress.update('Recovering contig seqs for %d genes' % (len(gene_caller_ids_of_interest)))
         where_clause_for_contigs = "contig in (%s)" % ', '.join(['"%s"' % s for s in contig_names_of_interest])
-        self.contig_sequences = contigs_db.get_some_rows_from_table_as_dict(t.contig_sequences_table_name, \
-                                                                            string_the_key=True, \
+        self.contig_sequences = contigs_db.get_some_rows_from_table_as_dict(t.contig_sequences_table_name,
+                                                                            string_the_key=True,
                                                                             where_clause=where_clause_for_contigs)
 
         self.progress.update('Recovering amino acid seqs for %d genes' % (len(gene_caller_ids_of_interest)))
-        self.aa_sequences = contigs_db.get_some_rows_from_table_as_dict(t.gene_amino_acid_sequences_table_name, \
+        self.aa_sequences = contigs_db.get_some_rows_from_table_as_dict(t.gene_amino_acid_sequences_table_name,
                                                                         where_clause=where_clause_for_genes)
 
-        self.genes_in_contigs = contigs_db.get_some_rows_from_table_as_dict(t.genes_in_contigs_table_name, \
+        self.genes_in_contigs = contigs_db.get_some_rows_from_table_as_dict(t.genes_in_contigs_table_name,
                                                                             where_clause=where_clause_for_genes)
 
         self.splits_in_contigs = list(split_names_of_interest)
@@ -251,7 +283,21 @@ class SequencesForHMMHits:
         return hits_in_splits, split_name_to_bin_id
 
 
-    def get_gene_hit_counts_per_hmm_source(self, sources=None):
+    def get_gene_hit_counts_per_hmm_source(self, sources=None, dont_include_models_with_multiple_domain_hits=False):
+        """This function returns a 2-level dictionary mapping genes to their number of HMM hits.
+
+        The outer dictionary is keyed by HMM source and the inner dictionary is keyed by gene name.
+
+        PARAMETERS
+        ==========
+        sources : list of str
+            A list of HMM sources to count hits for. If not provided, will use all possible sources in the HMM hits table
+        dont_include_models_with_multiple_domain_hits : Boolean
+            A flag variable to control whether we return counts for models that belong to multple HMM sources. This is
+            relevant to the NumGenomesEstimator class, in which case we need to remove any genes that have hits from multiple
+            single-copy core gene domains to avoid double-counting. See https://github.com/merenlab/anvio/issues/2231 for details
+        """
+
         if not sources:
             sources = [source for source in self.hmm_hits_info]
         else:
@@ -265,19 +311,70 @@ class SequencesForHMMHits:
                                   "in its databases, but some of the sources you requested do not seem to be found anywhere :/ "
                                   "Here is the list of those that failed you: '%s'." % (','.join(sources)))
 
+        hmm_hits = list(self.hmm_hits.values())
+        models_to_remove = {}
+        if dont_include_models_with_multiple_domain_hits:
+            observed_gcids_to_sources = {}
+            # first get list of HMM hits, HMM model names and sources for each gene callers id
+            for index, entry in enumerate(hmm_hits):
+                source = entry['source']
+                gcid = entry['gene_callers_id']
+                model = entry['gene_name']
+                if source in sources:
+                    if gcid in observed_gcids_to_sources:
+                        observed_gcids_to_sources[gcid]['hit_indices'].append(index)
+                        if source not in observed_gcids_to_sources[gcid]['hmm_models']:
+                            observed_gcids_to_sources[gcid]['hmm_models'][source] = set([])
+                        observed_gcids_to_sources[gcid]['hmm_models'][source].add(model)
+                    else:
+                        observed_gcids_to_sources[gcid] = {'hit_indices': [index],
+                                                           'hmm_models': {source: set([model])}}
+
+            # then we identify the models with multi-domain hits
+            for g, info in observed_gcids_to_sources.items():
+                s_list = info['hmm_models'].keys()
+                if len(s_list) > 1:
+                    for s, m_set in info['hmm_models'].items():
+                        if s in models_to_remove:
+                            models_to_remove[s].update(m_set)
+                        else:
+                            models_to_remove[s] = m_set
+
+            # inform the user what is going on
+            num_models_affected = 0
+            num_model_strs = []
+            for s, m_set in models_to_remove.items():
+                num = len(m_set)
+                num_models_affected += num
+                num_model_strs.append(f"{num} from {s}")
+            if num_models_affected > 0:
+                self.run.warning(f"Hello there from the SequencesForHMMHits.get_gene_hit_counts_per_hmm_source() function. "
+                             f"Just so you know, someone asked for SCG HMMs that belong to multiple sources *not* to be "
+                             f"counted, and this will result in {num_models_affected} models "
+                             f"to be removed from our counts, more specifically: {', '.join(num_model_strs)}. You can "
+                             f"run this program with the `--debug` flag if you want to see a list of the models that we "
+                             f"will ignore from each HMM source.")
+
         gene_hit_counts = {}
         for source in sources:
             gene_hit_counts[source] = {}
 
+            if anvio.DEBUG and source in models_to_remove:
+                self.run.info_single(f"Models to be ignored for source {source}: {', '.join(models_to_remove[source])}")
+
             for gene_name in self.hmm_hits_info[source]['genes'].split(','):
-                gene_hit_counts[source][gene_name.strip()] = 0
+                name = gene_name.strip()
+                # avoid counting the problematic models
+                if (not dont_include_models_with_multiple_domain_hits) or (source not in models_to_remove) or (name not in models_to_remove[source]):
+                    gene_hit_counts[source][name] = 0
 
-        for entry in list(self.hmm_hits.values()):
+        for entry in hmm_hits:
             source    = entry['source']
-            gene_name = entry['gene_name']
+            gene_name = entry['gene_name'].strip()
 
-            if source in sources:
-                gene_hit_counts[source][gene_name.strip()] += 1
+            if source in sources and (not dont_include_models_with_multiple_domain_hits or (source not in models_to_remove) or
+                                                    gene_name not in models_to_remove[source]):
+                gene_hit_counts[source][gene_name] += 1
 
         return gene_hit_counts
 
@@ -288,12 +385,12 @@ class SequencesForHMMHits:
         if not len(SCG_sources):
             return {}
 
-        gene_hit_counts_per_hmm_source = self.get_gene_hit_counts_per_hmm_source(SCG_sources)
+        gene_hit_counts_per_hmm_source = self.get_gene_hit_counts_per_hmm_source(SCG_sources, dont_include_models_with_multiple_domain_hits=True)
 
         num_genomes_per_SCG_source = {}
         for SCG_source in SCG_sources:
             l = list(gene_hit_counts_per_hmm_source[SCG_source].values())
-            num_genomes_per_SCG_source[SCG_source] = {'num_genomes': int(stats.mode(l).mode[0]),
+            num_genomes_per_SCG_source[SCG_source] = {'num_genomes': int(stats.mode(l)[0]),
                                                       'domain': self.hmm_hits_info[SCG_source]['domain']}
 
         return num_genomes_per_SCG_source
@@ -427,7 +524,7 @@ class SequencesForHMMHits:
 
         for gene_callers_id in hits_per_gene_caller_id:
             if len(hits_per_gene_caller_id[gene_callers_id]) > 1:
-                hit_ids_to_remove = [tpl[1] for tpl in sorted([(hmm_sequences_dict_for_splits[hit]['e_value'], hit) \
+                hit_ids_to_remove = [tpl[1] for tpl in sorted([(hmm_sequences_dict_for_splits[hit]['e_value'], hit)
                                                                     for hit in hits_per_gene_caller_id[gene_callers_id]])[1:]]
                 for hit_id_to_remove in hit_ids_to_remove:
                     hmm_sequences_dict_for_splits.pop(hit_id_to_remove)
@@ -487,6 +584,43 @@ class SequencesForHMMHits:
         return hmm_sequences_dict_for_splits
 
 
+    def filter_hmm_sequences_dict_for_contigs_to_keep_only_best_hits(self, hmm_sequences_dict_for_splits):
+        """This takes the output of `get_sequences_dict_for_hmm_hits_in_splits`, and goes through every hit\
+           to identify for each contig hits with the same gene name and source. If there are multiple gene\
+           names and source on a contig, removes every other except the one with the smallest e-value."""
+
+        hits_per_contig = {}
+
+        for hit_unique_id, hit in hmm_sequences_dict_for_splits.items():
+            contig = hit['contig']
+            source = hit['source']
+            gene_name = hit['gene_name']
+
+            if contig not in hits_per_contig:
+                hits_per_contig[contig] = {}
+
+            if source not in hits_per_contig[contig]:
+                hits_per_contig[contig][source] = {}
+
+            if gene_name not in hits_per_contig[contig][source]:
+                hits_per_contig[contig][source][gene_name] = []
+
+            hits_per_contig[contig][source][gene_name].append((hit['e_value'], hit_unique_id))
+
+        hit_unique_ids_to_remove = set([])
+
+        for contig in hits_per_contig:
+            for source in hits_per_contig[contig]:
+                for gene_name, hits in hits_per_contig[contig][source].items():
+                    if len(hits) > 1:
+                        hit_unique_ids_to_remove.update([t[1] for t in sorted(hits)][1:])
+
+        for hit_unique_id in hit_unique_ids_to_remove:
+            hmm_sequences_dict_for_splits.pop(hit_unique_id)
+
+        return hmm_sequences_dict_for_splits
+
+
     def get_gene_num_occurrences_across_bins(self, hmm_sequences_dict_for_splits):
         """Get a dictionary of gene names and their number of occurrences across all bins"""
 
@@ -530,6 +664,61 @@ class SequencesForHMMHits:
         return num_genes_missing_per_bin
 
 
+    def filter_hmm_sequences_dict_for_genes_that_are_too_long(self, hmm_sequences_dict_for_splits, ignore_genes_longer_than=0):
+        """This takes in your `hmm_sequences_dict_for_splits`, and removes genes that are too long"""
+
+        if not isinstance(ignore_genes_longer_than, int):
+            raise ConfigError("The `--ignore-genes-longer-than` expects an integer argument :/")
+
+        # we will keep track of these bad bois
+        gene_calls_removed = set([])
+
+        # we identify entry ids that describe genes that are too long for removal
+        entry_ids_to_remove = set([])
+        for entry_id in hmm_sequences_dict_for_splits:
+            if hmm_sequences_dict_for_splits[entry_id]['length'] > ignore_genes_longer_than:
+                entry_ids_to_remove.add(entry_id)
+                gene_calls_removed.add(hmm_sequences_dict_for_splits[entry_id]['gene_callers_id'])
+
+        # we return early if there is nothing to be done
+        if not len(entry_ids_to_remove):
+            self.run.warning(f"You asked anvi'o to remove genes that are longer than {ignore_genes_longer_than} nts from your "
+                             f"HMM hits. But none of the gene calls were longer than that value, so you get to keep everything.",
+                             header="A MESSAGE FROM YOUR GENE LENGTH FILTER 📏")
+            return (hmm_sequences_dict_for_splits, set([]), set([]))
+
+        # if we are here, it means there are things to be gotten rid of. we will remove things
+        # while keeping the user informed.
+        self.run.warning(f"You asked anvi'o to remove genes that are longer than {ignore_genes_longer_than} nts from your "
+                         f"HMM hits. There were a total of {len(entry_ids_to_remove)} HMM hits that matched to gene calls "
+                         f"that were longer than {ignore_genes_longer_than}, and they are now removed from your analysis. "
+                         f"The following lines list all these gene calls, their length, and which model they belonged.",
+                         header="A MESSAGE FROM YOUR GENE LENGTH FILTER 📏", lc='yellow')
+
+        # before we actually start removing stuff, we first learn all bin names that are in the master dict
+        bin_names_in_original_dict = set([])
+        for entry in hmm_sequences_dict_for_splits.values():
+            bin_names_in_original_dict.add(entry['bin_id'])
+
+        # puts in business socks
+        for entry_id in entry_ids_to_remove:
+            e = hmm_sequences_dict_for_splits[entry_id]
+            self.run.info_single(f"Source: {e['source']} / Model: {e['gene_name']} /  Bin: {e['bin_id']} / "
+                                 f"Gene call: {e['gene_callers_id']} / Length: {e['length']}",
+                                 cut_after=None, level=2)
+            hmm_sequences_dict_for_splits.pop(entry_id)
+
+        # now we're done, and we will take another look at the dict to figure out remaining bins
+        bin_names_in_filtered_dict = set([])
+        for entry in hmm_sequences_dict_for_splits.values():
+            bin_names_in_filtered_dict.add(entry['bin_id'])
+
+        # bins we lost
+        bins_removed = bin_names_in_original_dict.difference(bin_names_in_filtered_dict)
+
+        return (hmm_sequences_dict_for_splits, gene_calls_removed, bins_removed)
+
+
     def filter_hmm_sequences_dict_from_genes_that_occur_in_less_than_N_bins(self, hmm_sequences_dict_for_splits, min_num_bins_gene_occurs=None):
         """This takes in your `hmm_sequences_dict_for_splits`, and removes genes that rarely occurs across bins.
 
@@ -567,7 +756,7 @@ class SequencesForHMMHits:
         self.run.info_single("Hi! The anvi'o function that was supposed to remove genes that were occurring in "
                              "less than X number of bins due to the use of `--min-num-bins-gene-occurs` is "
                              "speaking. What follows is a report of what happened after anvi'o tried to remove "
-                             "genes that were occurring in at least %d of the %d bins you had at this point." \
+                             "genes that were occurring in at least %d of the %d bins you had at this point."
                                     % (min_num_bins_gene_occurs, len(all_bins)), nl_before=1, nl_after=1)
 
         self.run.info('All genes (%d)' % len(all_genes), ', '.join(all_genes), nl_after=1)
@@ -578,6 +767,55 @@ class SequencesForHMMHits:
             return (utils.get_filtered_dict(hmm_sequences_dict_for_splits, 'gene_name', genes_to_keep), genes_to_remove)
         else:
             return (hmm_sequences_dict_for_splits, set([]))
+
+
+    def filter_hmm_sequences_dict_for_to_only_include_specific_genes(self, hmm_sequences_dict_for_splits, gene_names=[]):
+        """This takes the dictionary for HMM hits, and removes all genes from it except the ones in `gene_names`.
+
+        It is critical to keep in mind that the removal of genes can leave behind no gene at all for some of the
+        genomes/bins. That's why this function tracks the genome names in the dictionary before and after to make
+        sure it can report the loss of genomes for the user to consider.
+        """
+
+        # gather all bin names
+        bin_names_in_original_dict = set([])
+        for entry in hmm_sequences_dict_for_splits.values():
+            bin_names_in_original_dict.add(entry['bin_id'])
+
+        # filter out every gene hit except those in `gene_names`
+        hmm_sequences_dict_for_splits = utils.get_filtered_dict(hmm_sequences_dict_for_splits, 'gene_name', set(gene_names))
+
+        # gather remaining bin names in the dict
+        bin_names_in_filtered_dict = set([])
+        for entry in hmm_sequences_dict_for_splits.values():
+            bin_names_in_filtered_dict.add(entry['bin_id'])
+
+        bins_that_are_lost = bin_names_in_original_dict.difference(bin_names_in_filtered_dict)
+
+        if not len(bins_that_are_lost):
+            # well, all bins are still in the data structure. we're good to return everything
+            return hmm_sequences_dict_for_splits, []
+
+        # if we are still here, it means some bins were gon buh-bye. we start by letting
+        # the user gently that stuff went south
+        self.run.info_single("Yo yo yo! The anvi'o function that helps you focus only on a specific list of gene names "
+                             "among your HMM hits is speaking (we are here most likely you used the --gene-names flag "
+                             "to get rid of all the other genes in a given HMM collection). What follows is a report of "
+                             "happened because ANVI'O ENDED UP LOSING SOME BINS/GENOMES FROM YOUR ANALYSIS AS THEY DID "
+                             "NOT HAVE *ANY* OF THE GENES YOU LISTED (sorry for the CAPS lock here, but we wanted to "
+                             "make sure you don't miss this, since this will certainly influence your downstream "
+                             "analyses). If you want to keep more bins in your analysis, you can include more genes "
+                             "in your `--gene-names` -- but of course it will not change the fact that some bins will "
+                             "still be missing some genes, and how does this patchiness will impact your downstream "
+                             "analyses (such as phylogenomics) is an important question that will require you to "
+                             "consider. Pro tip: you can always use the program `anvi-gen-function-matrix` "
+                             "to see the distribution of HMM hits across your bins/genomes.", nl_before=1, nl_after=1)
+
+        self.run.info('Num bins at the beginning of this filter', len(bin_names_in_original_dict), nl_after=1)
+        self.run.info(f'Num bins that lacked the {P("gene", len(gene_names))} in `--gene-names`', len(bins_that_are_lost), nl_after=1, mc='red')
+        self.run.info('Bins that are no more in the analysis', ', '.join(bins_that_are_lost), nl_after=1, mc='red')
+
+        return hmm_sequences_dict_for_splits, bins_that_are_lost
 
 
     def filter_hmm_sequences_dict_for_bins_that_lack_more_than_N_genes(self, hmm_sequences_dict_for_splits, gene_names, max_num_genes_missing=0):
@@ -613,9 +851,22 @@ class SequencesForHMMHits:
 
 
     def get_FASTA_header_and_sequence_for_gene_unique_id(self, hmm_sequences_dict_for_splits, gene_unique_id):
-        entry = hmm_sequences_dict_for_splits[gene_unique_id]
-        header = '%s___%s ' % (entry['gene_name'], gene_unique_id) + '|'.join(['%s:%s' % (k, str(entry[k])) for k in ['bin_id', 'source', 'e_value', 'contig', 'gene_callers_id', 'start', 'stop', 'length']])
+        e = hmm_sequences_dict_for_splits[gene_unique_id]
+
+        self.defline_data_dict = {'gene_name': e['gene_name'],
+                                  'gene_callers_id': e['gene_callers_id'],
+                                  'contig_name': e['contig'],
+                                  'gene_unique_id': gene_unique_id,
+                                  'bin_name': e['bin_id'],
+                                  'source': e['source'],
+                                  'e_value': e['e_value'],
+                                  'start': e['start'],
+                                  'stop': e['stop'],
+                                  'length': e['length']}
+
+        header = utils.get_f_string_evaluated_by_dict(self.defline_format, self.defline_data_dict)
         sequence = hmm_sequences_dict_for_splits[gene_unique_id]['sequence']
+
         return (header, sequence)
 
 
@@ -671,7 +922,7 @@ class SequencesForHMMHits:
                 raise ConfigError("One or more gene names in the genes order list does seem to appear among the genes described "
                                   "by the HMM sources (which translates to 'terrible news'). Here are the genes that cause this "
                                   "issue if you want to fix this: '%s' (and here are the HMM sources you have been using for this "
-                                  "operation in case it helps: '%s')." \
+                                  "operation in case it helps: '%s')."
                                               % (', '.join(genes_in_genes_order_but_missing_in_hmm_source), ', '.join(self.sources)))
             gene_names = genes_order
         else:
@@ -702,10 +953,10 @@ class SequencesForHMMHits:
         for i in range(0, num_genes):
             gene_name = all_gene_names[i]
             self.progress.update('working on %s (%d of %d) ...' % (gene_name, i + 1, num_genes))
-            genes_list = [(bin_name, genes_in_bins_dict[gene_name][bin_name]) \
-                                                        for bin_name in genes_in_bins_dict[gene_name] \
+            genes_list = [(bin_name, genes_in_bins_dict[gene_name][bin_name])
+                                                        for bin_name in genes_in_bins_dict[gene_name]
                                                                            if bin_name in genes_in_bins_dict[gene_name]]
-            genes_in_bins_dict[gene_name] = aligner(run=terminal.Run(verbose=False)).run_stdin(genes_list)
+            genes_in_bins_dict[gene_name] = aligner(run=terminal.Run(verbose=False)).run_default(genes_list, debug=anvio.DEBUG)
             gene_lengths[gene_name] = len(list(genes_in_bins_dict[gene_name].values())[0])
         self.progress.end()
 
@@ -741,7 +992,7 @@ class SequencesForHMMHits:
             run.warning("You asked for some genes that were missing from all bins this class had in the "
            "HMM hits dictionary (here is a list of them: '%s'). Not knowing what to do with this werid "
            "situation, anvi'o put gap characters for all of them and retained your order. Here are those "
-           "genes that missed the party: '%s'" % \
+           "genes that missed the party: '%s'" %
                 (', '.join(bin_names_in_dict), ', '.join(set(gene_names_missing_from_everywhere))))
 
         f.close()
@@ -750,7 +1001,7 @@ class SequencesForHMMHits:
             utils.gen_NEXUS_format_partition_file_for_phylogenomics(partition_file_path, [(g, gene_lengths[g]) for g in gene_names], separator, run=self.run, progress=self.progress)
 
 
-    def __store_individual_hmm_sequences_into_FASTA(self, hmm_sequences_dict_for_splits, output_file_path, wrap=120, separator = 'XXX', genes_order=None, align_with=None):
+    def __store_individual_hmm_sequences_into_FASTA(self, hmm_sequences_dict_for_splits, output_file_path, wrap=120, separator = 'XXX', genes_order=None, align_with=None, header_section_separator=' ', sequence_in_header=False):
         """Stores every sequence in hmm_sequences_dict_for_splits into the `output_file_path`.
 
            Please do NOT directly access to this function, and use `store_hmm_sequences_into_FASTA`
@@ -771,28 +1022,37 @@ class SequencesForHMMHits:
 
             self.progress.new('Alignment')
             self.progress.update('Working on %d sequences ...' % (len(genes_list)))
-            genes_aligned = aligner(run=terminal.Run(verbose=False)).run_stdin(genes_list)
+            genes_aligned = aligner(run=terminal.Run(verbose=False)).run_default(genes_list, debug=anvio.DEBUG)
             self.progress.end()
 
             for gene_id in genes_aligned:
                 hmm_sequences_dict_for_splits[gene_id]['sequence'] = genes_aligned[gene_id]
 
-        f = open(output_file_path, 'w')
+        with open(output_file_path, 'w') as f:
+            for gene_unique_id in hmm_sequences_dict_for_splits:
+                header, sequence = self.get_FASTA_header_and_sequence_for_gene_unique_id(hmm_sequences_dict_for_splits, gene_unique_id)
 
-        for gene_unique_id in hmm_sequences_dict_for_splits:
-            header, sequence = self.get_FASTA_header_and_sequence_for_gene_unique_id(hmm_sequences_dict_for_splits, gene_unique_id)
+                if wrap:
+                    sequence = textwrap.fill(sequence, wrap, break_on_hyphens=False)
 
-            if wrap:
-                sequence = textwrap.fill(sequence, wrap, break_on_hyphens=False)
-
-            f.write('>%s\n' % header)
-            f.write('%s\n' % sequence)
-
-        f.close()
+                f.write('>%s\n' % header)
+                f.write('%s\n' % sequence)
 
 
-    def store_hmm_sequences_into_FASTA(self, hmm_sequences_dict_for_splits, output_file_path, wrap=120, concatenate_genes=False, partition_file_path=None, separator=None, genes_order=None, align_with=None, just_do_it=False):
-        """Stores HMM sequences into a FASTA file."""
+    def store_hmm_sequences_into_FASTA(self, hmm_sequences_dict_for_splits, output_file_path, wrap=120, concatenate_genes=False, partition_file_path=None, separator=None, genes_order=None, align_with=None, header_section_separator=' ', sequence_in_header=False, just_do_it=False):
+        """Stores HMM sequences into a FASTA file.
+
+        The parameters, `header_section_separator` and `sequence_in_header`, were added for the
+        benefit of `genomictrnaseq.Integrator`.
+
+        `header_section_separator` allows replacement of the default space separating sections of
+        information in the deflines. BLAST drops anything after the first space in writing the
+        defline to the output file, say, in the `sseqid` field.
+
+        `sequence_in_header` adds a section to the defline containing the sequence itself. This is
+        again useful in the BLAST output file, since there is no option to output the full query or
+        subject sequence.
+        """
 
         filesnpaths.is_output_file_writable(output_file_path)
         filesnpaths.is_output_file_writable(partition_file_path) if partition_file_path else None
@@ -817,7 +1077,7 @@ class SequencesForHMMHits:
         if concatenate_genes:
             self.__store_concatenated_hmm_sequences_into_FASTA(hmm_sequences_dict_for_splits, output_file_path, partition_file_path, wrap, separator, genes_order, align_with, just_do_it)
         else:
-            self.__store_individual_hmm_sequences_into_FASTA(hmm_sequences_dict_for_splits, output_file_path, wrap, separator, genes_order, align_with)
+            self.__store_individual_hmm_sequences_into_FASTA(hmm_sequences_dict_for_splits, output_file_path, wrap, separator, genes_order, align_with, header_section_separator, sequence_in_header)
 
 
 class NumGenomesEstimator(SequencesForHMMHits):

@@ -25,8 +25,7 @@ import anvio.filesnpaths as filesnpaths
 from anvio.errors import ConfigError
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2020, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -217,7 +216,7 @@ class Vmatch(object):
 
         pid = "Vmatch"
         self.progress.new(pid)
-        self.progress.update(f"Setting up search")
+        self.progress.update("Setting up search")
 
         with open(self.fasta_query_path) as query_file:
             for line_num, line in enumerate(query_file, 1):

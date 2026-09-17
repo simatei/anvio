@@ -1,5 +1,3 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 """
     Common routes for bottle web server.
 
@@ -53,8 +51,7 @@ from anvio.tables.miscdata import TableForLayerOrders
 from anvio.tables.collections import TablesForCollections
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = ["A. Murat Eren"]
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -76,6 +73,8 @@ class BottleApplication(Bottle):
 
         # WSGI for bottle to use
         self._wsgi_for_bottle = "paste"
+
+        self.additional_gc_data = None
 
         A = lambda x: self.args.__dict__[x] if x in self.args.__dict__ else None
 
@@ -144,55 +143,73 @@ class BottleApplication(Bottle):
 
 
     def register_routes(self):
-        self.route('/',                                        callback=self.redirect_to_app)
-        self.route('/app/:filename#.*#',                       callback=self.send_static)
-        self.route('/app/shutdown',                            callback=self.server_shutdown)
-        self.route('/data/news',                               callback=self.get_news)
-        self.route('/data/<name>',                             callback=self.send_data)
-        self.route('/data/view/<view_id>',                     callback=self.get_view_data)
-        self.route('/tree/<items_order_id>',                   callback=self.get_items_order)
-        self.route('/state/all',                               callback=self.state_all)
-        self.route('/state/get/<state_name>',                  callback=self.get_state)
-        self.route('/state/save/<state_name>',                 callback=self.save_state, method='POST')
-        self.route('/data/charts/<order_name>/<item_name>',    callback=self.charts, method='POST')
-        self.route('/data/completeness',                       callback=self.completeness, method='POST')
-        self.route('/data/collections',                        callback=self.get_collections)
-        self.route('/data/collection/<collection_name>',       callback=self.get_collection_dict)
-        self.route('/store_collection',                        callback=self.store_collections_dict, method='POST')
-        self.route('/store_description',                       callback=self.store_description, method='POST')
-        self.route('/upload_project',                          callback=self.upload_project, method='POST')
-        self.route('/data/contig/<split_name>',                callback=self.get_sequence_for_split)
-        self.route('/summarize/<collection_name>',             callback=self.gen_summary)
-        self.route('/summary/<collection_name>/:filename#.*#', callback=self.send_summary_static)
-        self.route('/data/gene/<gene_callers_id>',             callback=self.get_sequence_for_gene_call)
-        self.route('/data/hmm/<bin_name>/<gene_name>',         callback=self.get_hmm_hit_from_bin)
-        self.route('/data/get_AA_sequences_for_gene_cluster/<gene_cluster_name>',  callback=self.get_AA_sequences_for_gene_cluster)
-        self.route('/data/pan_gene_popup/<gene_callers_id>/<genome_name>',         callback=self.get_gene_popup_for_pan)
-        self.route('/data/geneclusters/<order_name>/<gene_cluster_name>',          callback=self.inspect_gene_cluster)
-        self.route('/data/charts_for_single_gene/<order_name>/<item_name>',        callback=self.charts_for_single_gene, method='POST')
-        self.route('/data/store_refined_bins',                 callback=self.store_refined_bins, method='POST')
-        self.route('/data/phylogeny/aligners',                 callback=self.get_available_aligners)
-        self.route('/data/phylogeny/programs',                 callback=self.get_available_phylogeny_programs)
-        self.route('/data/phylogeny/generate_tree',            callback=self.generate_tree, method='POST')
-        self.route('/data/search_functions',                   callback=self.search_functions, method='POST')
-        self.route('/data/get_contigs_stats',                  callback=self.get_contigs_stats)
-        self.route('/data/get_initial_data',                   callback=self.get_initial_data)
-        self.route('/data/get_column_info',                    callback=self.get_column_info, method='POST')
-        self.route('/data/get_structure/<gene_callers_id:int>',callback=self.get_structure)
-        self.route('/data/get_variability',                    callback=self.get_variability, method='POST')
-        self.route('/data/store_variability',                  callback=self.store_variability, method='POST')
-        self.route('/data/store_structure_as_pdb',             callback=self.store_structure_as_pdb, method='POST')
-        self.route('/data/get_gene_function_info/<gene_callers_id:int>',             callback=self.get_gene_function_info)
-        self.route('/data/get_model_info/<gene_callers_id:int>',             callback=self.get_model_info)
-        self.route('/data/filter_gene_clusters',               callback=self.filter_gene_clusters, method='POST')
-        self.route('/data/reroot_tree',                        callback=self.reroot_tree, method='POST')
-        self.route('/data/save_tree',                          callback=self.save_tree, method='POST')
-        self.route('/data/check_homogeneity_info',             callback=self.check_homogeneity_info, method='POST')
-        self.route('/data/search_items',                       callback=self.search_items_by_name, method='POST')
-        self.route('/data/get_taxonomy',                       callback=self.get_taxonomy, method='POST')
-        self.route('/data/get_functions_for_gene_clusters',    callback=self.get_functions_for_gene_clusters, method='POST')
-        self.route('/data/get_gene_info/<gene_callers_id>',    callback=self.get_gene_info)
-        self.route('/data/get_metabolism',                     callback=self.get_metabolism)
+        self.route('/',                                                           callback=self.redirect_to_app)
+        self.route('/app/:filename#.*#',                                          callback=self.send_static)
+        self.route('/app/shutdown',                                               callback=self.server_shutdown)
+        self.route('/data/news',                                                  callback=self.get_news)
+        self.route('/data/<name>',                                                callback=self.send_data)
+        self.route('/data/view/<view_id>',                                        callback=self.get_view_data)
+        self.route('/tree/<items_order_id>',                                      callback=self.get_items_order)
+        self.route('/state/all',                                                  callback=self.state_all)
+        self.route('/state/get/<state_name>',                                     callback=self.get_state)
+        self.route('/state/save/<state_name>',                                    callback=self.save_state, method='POST')
+        self.route('/data/charts/<order_name>/<item_name>',                       callback=self.charts, method='POST')
+        self.route('/data/completeness',                                          callback=self.completeness, method='POST')
+        self.route('/data/collections',                                           callback=self.get_collections)
+        self.route('/data/collection/<collection_name>',                          callback=self.get_collection_dict)
+        self.route('/store_collection',                                           callback=self.store_collections_dict, method='POST')
+        self.route('/store_description',                                          callback=self.store_description, method='POST')
+        self.route('/upload_project',                                             callback=self.upload_project, method='POST')
+        self.route('/data/contig/<split_name>',                                   callback=self.get_sequence_for_split)
+        self.route('/summarize/<collection_name>',                                callback=self.gen_summary, method='POST')
+        self.route('/summary/<collection_name>/:filename#.*#',                    callback=self.send_summary_static)
+        self.route('/data/gene/<gene_callers_id>',                                callback=self.get_sequence_for_gene_call)
+        self.route('/data/hmm/<bin_name>/<gene_name>',                            callback=self.get_hmm_hit_from_bin)
+        self.route('/data/get_AA_sequences_for_gene_cluster/<gene_cluster_name>', callback=self.get_AA_sequences_for_gene_cluster)
+        self.route('/data/pan_gene_popup/<gene_callers_id>/<genome_name>',        callback=self.get_gene_popup_for_pan)
+        self.route('/data/geneclusters/<order_name>/<gene_cluster_name>',         callback=self.inspect_gene_cluster)
+        self.route('/data/charts_for_single_gene/<order_name>/<item_name>',       callback=self.charts_for_single_gene, method='POST')
+        self.route('/data/store_refined_bins',                                    callback=self.store_refined_bins, method='POST')
+        self.route('/data/phylogeny/aligners',                                    callback=self.get_available_aligners)
+        self.route('/data/phylogeny/programs',                                    callback=self.get_available_phylogeny_programs)
+        self.route('/data/phylogeny/generate_tree',                               callback=self.generate_tree, method='POST')
+        self.route('/data/search_functions',                                      callback=self.search_functions, method='POST')
+        self.route('/data/get_contigs_stats',                                     callback=self.get_contigs_stats)
+        self.route('/data/get_initial_data',                                      callback=self.get_initial_data)
+        self.route('/data/get_column_info',                                       callback=self.get_column_info, method='POST')
+        self.route('/data/get_structure/<gene_callers_id:int>',                   callback=self.get_structure)
+        self.route('/data/get_variability',                                       callback=self.get_variability, method='POST')
+        self.route('/data/store_variability',                                     callback=self.store_variability, method='POST')
+        self.route('/data/store_structure_as_pdb',                                callback=self.store_structure_as_pdb, method='POST')
+        self.route('/data/get_gene_function_info/<gene_callers_id:int>',          callback=self.get_gene_function_info)
+        self.route('/data/get_model_info/<gene_callers_id:int>',                  callback=self.get_model_info)
+        self.route('/data/filter_gene_clusters',                                  callback=self.filter_gene_clusters, method='POST')
+        self.route('/data/reroot_tree',                                           callback=self.reroot_tree, method='POST')
+        self.route('/data/save_tree',                                             callback=self.save_tree, method='POST')
+        self.route('/data/check_homogeneity_info',                                callback=self.check_homogeneity_info, method='POST')
+        self.route('/data/get_additional_gc_data/<gc_id>/<gc_key>',               callback=self.get_additional_gc_data, method='POST')
+        self.route('/data/search_items',                                          callback=self.search_items_by_name, method='POST')
+        self.route('/data/get_taxonomy',                                          callback=self.get_taxonomy, method='POST')
+        self.route('/data/get_functions_for_genes_in_splits',                     callback=self.get_functions_for_genes_in_splits, method='POST')
+        self.route('/data/get_functions_for_gene_clusters',                       callback=self.get_functions_for_gene_clusters, method='POST')
+        self.route('/data/get_functions_for_a_collection_of_genes',               callback=self.get_functions_for_a_collection_of_genes, method='POST')
+        self.route('/data/get_gene_info/<gene_callers_id>',                       callback=self.get_gene_info)
+        self.route('/data/get_metabolism',                                        callback=self.get_metabolism)
+        self.route('/data/get_scale_bar',                                         callback=self.get_scale_bar, method='POST')
+        self.route('/pangraph/save_pangraph_state',                               callback=self.save_pangraph_state, method='POST')
+        self.route('/pangraph/load_pangraph_state',                               callback=self.load_pangraph_state, method='POST')
+        self.route('/pangraph/get_pangraph_states',                               callback=self.get_pangraph_states)
+        self.route('/pangraph/get_pangraph_json_data',                            callback=self.get_pangraph_json_data)
+        self.route('/pangraph/initial_pangraph_json_data',                        callback=self.initial_pangraph_json_data)
+        self.route('/pangraph/rerun_pangraph_json_data',                          callback=self.rerun_pangraph_json_data, method='POST')
+        self.route('/pangraph/get_pangraph_synteny_gene_cluster_alignment',       callback=self.get_pangraph_synteny_gene_cluster_alignment, method="POST")
+        self.route('/pangraph/get_pangraph_synteny_gene_cluster_function',        callback=self.get_pangraph_synteny_gene_cluster_function, method="POST")
+        self.route('/pangraph/get_pangraph_synteny_gene_cluster_region',          callback=self.get_pangraph_synteny_gene_cluster_region, method="POST")
+        self.route('/pangraph/get_pangraph_synteny_gene_cluster_search_result',   callback=self.get_pangraph_synteny_gene_cluster_search_result, method="POST")
+        self.route('/pangraph/get_pangraph_synteny_gc_functions_and_metabolism',  callback=self.get_pangraph_synteny_gc_functions_and_metabolism, method="POST")
+        self.route('/pangraph/get_pangraph_bin_sequences_fasta',                  callback=self.get_pangraph_bin_sequences_fasta, method="POST")
+        self.route('/pangraph/session_id',                                        callback=self.get_pangraph_session_id)
+        self.route('/pangraph/store_description',                                 callback=self.store_pangraph_description, method='POST')
 
 
     def run_application(self, ip, port):
@@ -201,7 +218,7 @@ class BottleApplication(Bottle):
             raise ConfigError("Anvi'o uses `%(wsgi)s` as a web server gateway interface, and you don't seem to have it. Which "
                               "means bad news. But the good news is that you can actually install it very easily. If you are "
                               "in a conda environment, try 'conda install %(wsgi)s'. If you are in a Python environment "
-                              "try 'pip install %(wsgi)s'. If you are not sure, start with conda, if it doesn't work, try pip." \
+                              "try 'pip install %(wsgi)s'. If you are not sure, start with conda, if it doesn't work, try pip."
                                     % {'wsgi': self._wsgi_for_bottle})
 
         try:
@@ -218,10 +235,17 @@ class BottleApplication(Bottle):
 
             if self.export_svg:
                 try:
-                    utils.run_selenium_and_export_svg("/".join([url, "app/index.html"]),
-                                                      self.args.export_svg,
-                                                      browser_path=self.browser_path,
-                                                      run=run)
+                    # Route to appropriate export function based on mode
+                    if self.interactive.mode == 'pangraph':
+                        utils.run_selenium_and_export_svg_for_pangraph("/".join([url, "app/pangraph.html"]),
+                                                                       self.args.export_svg,
+                                                                       browser_path=self.browser_path,
+                                                                       run=run)
+                    else:
+                        utils.run_selenium_and_export_svg("/".join([url, "app/index.html"]),
+                                                          self.args.export_svg,
+                                                          browser_path=self.browser_path,
+                                                          run=run)
                 except Exception as e:
                     print(e)
                 finally:
@@ -262,6 +286,8 @@ class BottleApplication(Bottle):
             homepage = 'structure.html'
         elif self.interactive.mode == 'metabolism':
             homepage = 'metabolism.html'
+        elif self.interactive.mode == 'pangraph':
+            homepage = 'pangraph.html'
         elif self.interactive.mode == 'inspect':
             redirect('/app/charts.html?id=%s&show_snvs=true&rand=%s' % (self.interactive.inspect_split_name, self.random_hash(8)))
 
@@ -361,7 +387,7 @@ class BottleApplication(Bottle):
                         item_lengths[gene_cluster] += len(self.interactive.gene_clusters[gene_cluster][genome])
 
             functions_sources = []
-            if self.interactive.mode == 'full' or self.interactive.mode == 'gene' or self.interactive.mode == 'refine':
+            if self.interactive.mode in ['full', 'gene', 'refine', 'codon-frequencies']:
                 functions_sources = list(self.interactive.gene_function_call_sources)
             elif self.interactive.mode == 'pan':
                 functions_sources = list(self.interactive.gene_clusters_function_sources)
@@ -382,6 +408,7 @@ class BottleApplication(Bottle):
                                  "layers_order":                       self.interactive.layers_order_data_dict,
                                  "layers_information":                 self.interactive.layers_additional_data_dict,
                                  "layers_information_default_order":   self.interactive.layers_additional_data_keys,
+                                 "items_additional_data_groups":       getattr(self.interactive, 'items_additional_data_groups', {}),
                                  "check_background_process":           True,
                                  "autodraw":                           autodraw,
                                  "inspection_available":               inspection_available,
@@ -979,9 +1006,11 @@ class BottleApplication(Bottle):
         for bin_name in data:
             bins_info_dict[bin_name] = {'html_color': colors[bin_name], 'source': "anvi-interactive"}
 
-        # the db here is either a profile db, or a pan db, but it can't be both:
+        # the db here is either a profile db, pan db, or pan-graph db, but it can't be both:
         if self.interactive.mode == 'gene':
             db_path = self.interactive.genes_db_path
+        elif self.interactive.mode == 'pangraph':
+            db_path = self.interactive.pan_graph_db_path
         else:
             db_path = self.interactive.pan_db_path or self.interactive.profile_db_path
 
@@ -1003,14 +1032,14 @@ class BottleApplication(Bottle):
 
     def store_description(self):
         if self.read_only:
-            return
+            return json.dumps({'status': 1, 'message': 'Server is in read-only mode.'})
 
         description = request.forms.get('description')
 
         db_path = self.interactive.pan_db_path or self.interactive.profile_db_path
         dbops.update_description_in_db(db_path, description)
         self.interactive.p_meta['description'] = description
-        return json.dumps("")
+        return json.dumps({'status': 0})
 
 
     def get_sequence_for_split(self, split_name):
@@ -1038,6 +1067,7 @@ class BottleApplication(Bottle):
         # common params. we will set pan/profile specific params a bit later:
         summarizer_args.collection_name = collection_name
         summarizer_args.taxonomic_level = self.interactive.taxonomic_level
+        init_gene_coverages = json.loads(request.forms.get('init_gene_coverages'))
 
         if self.interactive.mode == 'pan':
             summarizer_args.pan_db = self.interactive.pan_db_path
@@ -1046,6 +1076,9 @@ class BottleApplication(Bottle):
         elif self.interactive.mode == 'full':
             summarizer_args.profile_db = self.interactive.profile_db_path
             summarizer_args.contigs_db = self.interactive.contigs_db_path
+            if init_gene_coverages:
+                summarizer_args.init_gene_coverages = True
+
             summarizer_args.output_dir = os.path.join(os.path.dirname(summarizer_args.profile_db), 'SUMMARY_%s' % collection_name)
         else:
             return json.dumps({'error': 'We do not know anything about this mode: "%s"' % self.interactive.mode})
@@ -1418,27 +1451,59 @@ class BottleApplication(Bottle):
             return json.dumps({'status': 1})
 
 
+    def get_additional_gc_data(self, gc_id, gc_key):
+        try:
+            return json.dumps({
+                'status': 0,
+                'gene_cluster_data': self.interactive.items_additional_data_dict[gc_id][gc_key]
+            })
+        except:
+            return json.dumps({'status': 1})
+
     def reroot_tree(self):
+        # Get the Newick tree string from the form data
         newick = request.forms.get('newick')
+        internal_node = request.forms.get('internal_node')
         tree = Tree(newick, format=1)
 
+        branch_support_value = {1:''}
+        unique_index = 1
+
+        if not internal_node:
+        # for every node that is not leaf or root, associate with a unique index
+            for node in tree.traverse():
+                if not node.is_leaf() and not node.is_root():
+                    unique_index += 1
+                    branch_support_value[unique_index] = node.name
+                    node.support = unique_index
+
+        # Find the leftmost and rightmost nodes based on the provided names
         left_most = tree.search_nodes(name=request.forms.get('left_most'))[0]
         right_most = tree.search_nodes(name=request.forms.get('right_most'))[0]
 
+        # Find the new root by identifying the common ancestor of the leftmost and rightmost nodes
         new_root = tree.get_common_ancestor(left_most, right_most)
+
+        # Set the new root as the outgroup
         tree.set_outgroup(new_root)
 
-        # Ete3 tree.write function replaces some charachters that we support in the interface.
-        # As a workaround we are going to encode node names with base32, after serialization
-        # we are going to decode them back.
+        if not internal_node:
+            # Assign support values as node names for non-leaf and non-root nodes
+            for node in tree.traverse():
+                if not node.is_leaf() and not node.is_root():
+                    node.name = branch_support_value[node.support]
+
+        # Encode node names using base32 encoding
         for node in tree.traverse('preorder'):
             node.name = 'base32' + base64.b32encode(node.name.encode('utf-8')).decode('utf-8')
 
+        # Serialize the tree to Newick format
         new_newick = tree.write(format=1)
 
-        # ete also converts base32 padding charachter "=" to "_" so we need to replace it.
-        new_newick = re.sub(r"base32(\w*)", lambda m: base64.b32decode(m.group(1).replace('_','=')).decode('utf-8'), new_newick)
+        # Decode base32 encoded node names back
+        new_newick = re.sub(r"base32(\w*)", lambda m: base64.b32decode(m.group(1).replace('_', '=')).decode('utf-8'), new_newick)
 
+        # Return the modified Newick format tree string as JSON
         return json.dumps({'newick': new_newick})
 
 
@@ -1463,6 +1528,38 @@ class BottleApplication(Bottle):
         return json.dumps(output)
 
 
+    def get_functions_for_a_collection_of_genes(self):
+        if not self.interactive.gene_function_calls_initiated:
+            message = "Gene functions seem to have not been initialized, so that button has nothing to show you :/ Please carry on."
+            run.warning(message)
+            return json.dumps({'status': 1, 'message': message})
+
+        gene_caller_ids = json.loads(request.forms.get('gene_caller_ids'))
+
+        # remember, the gene caller ids we get here will all ahve the `g_` prefix (why? because
+        # anvi'o refuses to work with trees where leaf names that are composed of digits only, and
+        # to cluster our genes we had to add `g_` to the beginning of them)
+        gene_caller_ids = [int(g.lstrip('g_')) for g in gene_caller_ids]
+
+        functions = {}
+        for gene_callers_id in gene_caller_ids:
+            if gene_callers_id not in self.interactive.gene_function_calls_dict:
+                functions[gene_callers_id] = {}
+            else:
+                functions[gene_callers_id] = self.interactive.gene_function_calls_dict[gene_callers_id]
+
+        if 'KOfam' in self.interactive.gene_function_call_sources:
+            kegg_metabolism_superdict, _ = self.interactive.get_metabolism_estimates_for_a_list_of_genes(gene_caller_ids)
+        else:
+            kegg_metabolism_superdict, _ = {'user_defined_enzymes': {}}, {}
+
+        payload = {'functions': functions,
+                   'metabolism': kegg_metabolism_superdict['user_defined_enzymes'],
+                   'sources': self.interactive.gene_function_call_sources}
+
+        return json.dumps(payload, default=utils.to_jsonable)
+
+
     def get_functions_for_gene_clusters(self):
         if not len(self.interactive.gene_clusters_function_sources):
             message = "Gene cluster functions seem to have not been initialized, so that button has nothing to show you :/ Please carry on."
@@ -1471,13 +1568,294 @@ class BottleApplication(Bottle):
 
         gene_cluster_names = json.loads(request.forms.get('gene_clusters'))
 
-        d = {}
+        functions = {}
         for gene_cluster_name in gene_cluster_names:
             if gene_cluster_name not in self.interactive.gene_clusters_functions_summary_dict:
                 message = (f"At least one of the gene clusters in your list (e.g., {gene_cluster_name}) is missing in "
                            f"the functions summary dict :/")
                 return json.dumps({'status': 1, 'message': message})
-                
-            d[gene_cluster_name] = self.interactive.gene_clusters_functions_summary_dict[gene_cluster_name]
 
-        return json.dumps({'functions': d, 'sources': list(self.interactive.gene_clusters_function_sources)})
+            functions[gene_cluster_name] = self.interactive.gene_clusters_functions_summary_dict[gene_cluster_name]
+
+        # do the metabolism thing
+        if 'KOfam' in self.interactive.gene_clusters_function_sources:
+            kegg_metabolism_superdict, _ = self.interactive.get_metabolism_estimates_for_a_list_of_gene_clusters(gene_cluster_names)
+        else:
+            kegg_metabolism_superdict, _ = {'user_defined_enzymes': {}}, {}
+
+        payload = {'functions': functions,
+                   'metabolism': kegg_metabolism_superdict['user_defined_enzymes'],
+                   'sources': list(self.interactive.gene_clusters_function_sources)}
+
+        return json.dumps(payload, default=utils.to_jsonable)
+
+
+    def get_functions_for_genes_in_splits(self):
+        if not self.interactive.gene_function_calls_initiated:
+            message = "Gene functions seem to have not been initialized, so that button has nothing to show you :/ Please carry on."
+            run.warning(message)
+            return json.dumps({'status': 1, 'message': message})
+
+        # Learn split names like a normal human
+        split_names = json.loads(request.forms.get('split_names'))
+
+        if not len(split_names):
+            message = "Some snafu happened and a function was called without its required input lol."
+            run.warning(message)
+            return json.dumps({'status': 1, 'message': message})
+
+        # Get gene calls from split names (but only if they are 'call_type' of 1)
+        gene_caller_ids = set()
+        contig_names = set()
+        for split_name in split_names:
+            for entry_id in self.interactive.split_name_to_genes_in_splits_entry_ids[split_name]:
+                gene_caller_id = self.interactive.genes_in_splits[entry_id]['gene_callers_id']
+                if gene_caller_id in self.interactive.genes_in_contigs_dict and self.interactive.genes_in_contigs_dict[gene_caller_id]['call_type'] == 1:
+                    gene_caller_ids.add(gene_caller_id)
+                    contig_names.add(self.interactive.splits_basic_info[split_name]['parent'])
+
+        if 'KOfam' in self.interactive.gene_function_call_sources:
+            kegg_metabolism_superdict, _ = self.interactive.get_metabolism_estimates_for_a_list_of_genes(list(gene_caller_ids))
+        else:
+            kegg_metabolism_superdict, _ = {'user_defined_enzymes': {}}, {}
+
+        payload = {'functions': {},
+                   'metabolism': kegg_metabolism_superdict['user_defined_enzymes'],
+                   'sources': self.interactive.gene_function_call_sources,
+                   'split_names': split_names,
+                   'contig_names': contig_names}
+
+        return json.dumps(payload, default=utils.to_jsonable)
+
+
+    def get_scale_bar(self):
+        try:
+            newick = request.json.get('newick')
+            tree = Tree(newick, format=1)
+
+            total_branch_length = tree.get_farthest_leaf()[1]
+
+        except Exception as e:
+            message = str(e.clear_text()) if hasattr(e, 'clear_text') else str(e)
+            return json.dumps({'status': 1, 'message': message})
+
+        return json.dumps({'scale_bar_value': total_branch_length})
+
+
+    def save_pangraph_state(self):
+        if self.read_only:
+            return json.dumps({'status_code': '0'})
+
+        try:
+            payload = request.json
+            state_name = payload['state_name']
+            state_dict = payload['state_values']
+            self.interactive.save_state(state_dict, state_name)
+            return json.dumps({'status_code': '1'})
+        except Exception as e:
+            return json.dumps({'status_code': '0', 'error': str(e)})
+
+    def load_pangraph_state(self):
+        try:
+            payload = request.json
+            state_name = payload['state_name']
+            self.interactive.load_state(state=state_name, order='default')
+            data = self.interactive.get_json()
+            return json.dumps({'status': 0, 'data': data})
+        except Exception as e:
+            return json.dumps({'status': 1, 'message': str(e)})
+
+    def get_pangraph_states(self):
+        states_info = {name: {'last_modified': info['last_modified']}
+                       for name, info in self.interactive.states.items()}
+        return json.dumps(states_info)
+
+
+    def get_pangraph_json_data(self):
+        try:
+            data = self.interactive.get_json()
+            return(json.dumps({'status': 0, 'data': data}))
+        except:
+            return(json.dumps({'status': 1, 'data': ''}))
+
+
+    def get_pangraph_session_id(self):
+        return json.dumps(self.session_id)
+
+
+    def store_pangraph_description(self):
+        if self.read_only:
+            return json.dumps({'status': 1, 'message': 'Server is in read-only mode.'})
+
+        description = request.forms.get('description')
+        dbops.update_description_in_db(self.interactive.pan_graph_db_path, description)
+        self.interactive.p_meta['description'] = description
+        return json.dumps({'status': 0})
+
+
+    def initial_pangraph_json_data(self):
+        try:
+            self.interactive.load_state('default', 'default')
+            data = self.interactive.get_json()
+            return(json.dumps({'status': 0, 'data': data, 'session_id': self.session_id}))
+        except Exception as e:
+            return json.dumps({'status': 1, 'message': str(e)})
+
+
+    def rerun_pangraph_json_data(self):
+        try:
+            payload = request.json
+            max_edge_length_filter = payload['maxlength']
+            gene_cluster_grouping_threshold = payload['condtr']
+            groupcompress = payload['groupcompress']
+            component = payload.get('component', 'CP_0001')
+
+            # The genomes the user currently has switched on. When this set shrinks, the
+            # graph is rebuilt as the subgraph those genomes induce and laid out afresh,
+            # so the picture reorganizes instead of merely hiding tracks. A missing key
+            # means "no subset asked for" (an older interface, or the full roster); an
+            # empty list means every genome was switched off, which rerun_state rejects.
+            genomes = payload.get('genomes')
+
+            self.interactive.rerun_state(gene_cluster_grouping_threshold, groupcompress, max_edge_length_filter,
+                                         component=component, genomes=genomes)
+            return(json.dumps({'status': 0}))
+        except Exception as e:
+            return(json.dumps({'status': 1, 'message': str(e)}))
+
+
+    def get_pangraph_synteny_gene_cluster_alignment(self):
+        try:
+            payload = request.json
+            synteny_gene_clusters = payload['synteny_gene_clusters']
+
+            data = self.interactive.get_sequences_for_synteny_gene_clusters(gene_cluster_names=set(synteny_gene_clusters))
+            return(json.dumps({'status': 0, 'data': data}))
+        except:
+            return(json.dumps({'status': 1, 'data': ''}))
+
+
+    def get_pangraph_synteny_gene_cluster_region(self):
+
+        try:
+            payload = request.json
+            synteny_gene_clusters = payload['synteny_gene_clusters']
+
+            data = {synteny_gene_cluster: self.interactive.synteny_gene_cluster_summary_info[synteny_gene_cluster] for synteny_gene_cluster in synteny_gene_clusters}
+
+            return(json.dumps({'status': 0, 'data': data}))
+        except:
+            return(json.dumps({'status': 1, 'data': ''}))
+
+
+    def get_pangraph_synteny_gene_cluster_function(self):
+        try:
+            payload = request.json
+            synteny_gene_clusters = payload['synteny_gene_clusters']
+
+            data = {synteny_gene_cluster: self.interactive.synteny_gene_clusters_functions_summary_dict[synteny_gene_cluster] for synteny_gene_cluster in synteny_gene_clusters}
+            return(json.dumps({'status': 0, 'data': data}))
+        except:
+            return(json.dumps({'status': 1, 'data': ''}))
+
+
+    def get_pangraph_synteny_gc_functions_and_metabolism(self):
+        try:
+            payload = request.json
+            synteny_gene_clusters = payload['synteny_gene_clusters']
+
+            functions = {}
+            for sgc in synteny_gene_clusters:
+                functions[sgc] = self.interactive.synteny_gene_clusters_functions_summary_dict.get(sgc, {})
+
+            # per-gene data: { sgc: { genome: { gene_callers_id: { source: "accession|||function" } } } }
+            gene_clusters = {}
+            for sgc in synteny_gene_clusters:
+                gene_clusters[sgc] = self.interactive.synteny_gene_clusters_functions_dict.get(sgc, {})
+
+            kegg_metabolism_superdict = {'user_defined_enzymes': {}}
+            if 'KOfam' in self.interactive.gene_clusters_function_sources:
+                try:
+                    kegg_metabolism_superdict, _ = self.interactive.get_metabolism_estimates_for_a_list_of_gene_clusters(synteny_gene_clusters)
+                except Exception as metabolism_error:
+                    return json.dumps({'status': 1, 'message': f"Metabolism estimation failed: {metabolism_error}"})
+
+            payload = {'status': 0,
+                       'functions': functions,
+                       'gene_clusters': gene_clusters,
+                       'metabolism': kegg_metabolism_superdict['user_defined_enzymes'],
+                       'sources': list(self.interactive.gene_clusters_function_sources)}
+
+            return json.dumps(payload, default=utils.to_jsonable)
+        except Exception as e:
+            return json.dumps({'status': 1, 'message': str(e)})
+
+
+    def get_pangraph_bin_sequences_fasta(self):
+        try:
+            payload = request.json
+            synteny_gene_clusters = payload['synteny_gene_clusters']
+            report_dna = payload.get('report_dna', False)
+
+            sequences = self.interactive.get_sequences_for_synteny_gene_clusters(
+                gene_cluster_names=set(synteny_gene_clusters),
+                report_DNA_sequences=report_dna
+            )
+
+            metadata = {}
+            for sgc in synteny_gene_clusters:
+                info = self.interactive.synteny_gene_cluster_summary_info.get(sgc, {})
+                metadata[sgc] = {'x': info.get('x', None), 'region': info.get('region', None)}
+
+            return json.dumps({'status': 0, 'sequences': sequences, 'metadata': metadata})
+        except Exception as e:
+            return json.dumps({'status': 1, 'message': str(e)})
+
+
+    def get_pangraph_synteny_gene_cluster_search_result(self):
+        try:
+            payload = request.json
+
+            # accept either a list of terms or a single comma-separated string
+            search_terms = payload['search_terms']
+            if isinstance(search_terms, str):
+                search_terms = [t.strip() for t in search_terms.split(',')]
+            search_terms = [t for t in search_terms if t]
+
+            requested_sources = payload.get('sources') or None
+
+            if not search_terms:
+                return(json.dumps({'status': 1, 'message': 'No search terms were provided.', 'data': {}}))
+
+            # search_for_gene_functions returns (gene_clusters, full_report) where
+            # gene_clusters maps each term -> [synteny gene cluster (node) id, ...], and
+            # full_report carries the per-gene-call annotation details.
+            gene_clusters, full_report = self.interactive.search_for_gene_functions(search_terms, requested_sources=requested_sources)
+
+            # Build a per-SynGC summary: which sources/accessions/annotations matched.
+            # 'n/a' means the functional hit did not end up in any synteny gene cluster.
+            data = {}
+            for entry in full_report:
+                gene_caller_id, genome_name, source, accession, function, search_term, gene_cluster_id = entry[:7]
+                if gene_cluster_id == 'n/a':
+                    continue
+                data.setdefault(gene_cluster_id, []).append({
+                    'genome': genome_name,
+                    'source': source,
+                    'accession': accession,
+                    'function': function,
+                    'search_term': search_term,
+                })
+
+            # The client only holds the active component's nodes, but function
+            # search spans the whole pangenome. Report each match's component so
+            # the UI can point the user to hits that live in other components.
+            components = {}
+            graph = self.interactive.pangenome_graph.graph
+            for gene_cluster_id in data:
+                if gene_cluster_id in graph.nodes:
+                    components[gene_cluster_id] = graph.nodes[gene_cluster_id].get('component_id', 'CP_0001')
+
+            return(json.dumps({'status': 0, 'data': data, 'components': components}))
+        except Exception as e:
+            return(json.dumps({'status': 1, 'message': str(e), 'data': {}}))

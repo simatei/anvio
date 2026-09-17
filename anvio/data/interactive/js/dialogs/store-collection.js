@@ -19,15 +19,16 @@
  */
 
 
-function StoreCollectionDialog() {
+function StoreCollectionDialog(exportFn) {
+    this.exportFn = exportFn || null;
     this.dialog = document.createElement('div');
     this.dialog.setAttribute('class', 'modal fade in');
 
     this.dialog.innerHTML = `<div class="modal-dialog">
             <div class="modal-content">
                 <div class="modal-header">
-                    <button class="close" data-dismiss="modal" type="button"><span>&times;</span></button>
                     <h4 class="modal-title">Store bin collection</h4>
+                    <button class="close" data-dismiss="modal" type="button"><span>&times;</span></button>
                 </div>
 
                 <div class="modal-body">
@@ -44,7 +45,7 @@ function StoreCollectionDialog() {
 
                 <div class="modal-footer">
                     <button type="button" class="btn btn-primary">Store</button>
-                    <button class="btn btn-default" data-dismiss="modal" type="button">Close</button>
+                    <button class="btn btn-outline-danger" data-dismiss="modal" type="button">Close</button>
                 </div>
             </div>
         </div>`;
@@ -89,9 +90,15 @@ StoreCollectionDialog.prototype.StoreCollection = async function() {
 
     if (this.collections.hasOwnProperty(collection_name) && this.collections[collection_name]['read_only']) {
         toastr.warning('This collection is read only.');
+        return;
     }
 
-    let collection_info = bins.ExportCollection();
+    if (this.collections.hasOwnProperty(collection_name) &&
+            !confirm(`A collection named "${collection_name}" already exists. Do you want to overwrite it?`)) {
+        return;
+    }
+
+    let collection_info = this.exportFn ? this.exportFn() : bins.ExportCollection();
 
     $.ajax({
         type: 'POST',

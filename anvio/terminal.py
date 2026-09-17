@@ -1,5 +1,3 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 """Relations with the console output, Progress and Run classes"""
 
 import os
@@ -14,7 +12,7 @@ import termios
 import datetime
 import textwrap
 
-from colored import fore, back, style
+from colored import Fore, Back, Style
 from collections import OrderedDict
 
 import anvio
@@ -24,8 +22,7 @@ import anvio.constants as constants
 from anvio.errors import TerminalError
 from anvio.ttycolors import color_text as c
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __maintainer__ = "A. Murat Eren"
@@ -37,6 +34,12 @@ __status__ = "Development"
 ansi_escape = re.compile(r'\x1B\[[0-?]*[ -/]*[@-~]')
 non_ascii_escape = re.compile(r'[^\x00-\x7F]+')
 CLEAR = lambda line: ansi_escape.sub('', non_ascii_escape.sub('', line.strip()))
+
+
+mc_color_dict = {'Yes': 'green',
+                 'True': 'green',
+                 'No': 'red',
+                 'False': 'red'}
 
 
 class SuppressAllOutput(object):
@@ -73,10 +76,10 @@ def pluralize(word, number, sfp="s", sfs=None, pfs=None, alt=None):
 
     >>> f"You have {num_sequences_in_fasta_file} sequences in your FASTA file."
 
-    This will print "You have 1 seqeunces in your FASTA file" like an idiot when there is only
+    This will print "You have 1 sequences in your FASTA file" like an idiot when there is only
     one sequence. An alternative is to do something more elaborate:
 
-    >>> f"You have {num_sequences_in_fasta_file} {'sequence' if num_sequences_in_fasta_file == 1 else 'seqeunces'}"
+    >>> f"You have {num_sequences_in_fasta_file} {'sequence' if num_sequences_in_fasta_file == 1 else 'sequences'}"
 
     Even though this will work beautifully, it works at the expense of the readability of the code
     for a minor inconvenience.
@@ -133,14 +136,75 @@ def pluralize(word, number, sfp="s", sfs=None, pfs=None, alt=None):
                     return f"{number} {word}"
 
 
+def get_terminal_width():
+    try:
+        terminal_width = max(get_terminal_size()[0], 60)
+    except:
+        # Getting the terminal size failed. It could be for many reasons: they may not have a
+        # screen, they may be running TempleOS, etc. We respond by giving a generous terminal
+        # width so that if they can see it at all, it truncates only the longest update messages.
+        terminal_width = 120
+
+    return terminal_width
+
+
+def get_terminal_size():
+    """function was taken from http://stackoverflow.com/a/566752"""
+    def ioctl_GWINSZ(fd):
+        try:
+            cr = struct.unpack('hh', fcntl.ioctl(fd, termios.TIOCGWINSZ, '1234'))
+        except:
+            return None
+        return cr
+    cr = ioctl_GWINSZ(0) or ioctl_GWINSZ(1) or ioctl_GWINSZ(2)
+    if not cr:
+        try:
+            fd = os.open(os.ctermid(), os.O_RDONLY)
+            cr = ioctl_GWINSZ(fd)
+            os.close(fd)
+        except:
+            pass
+    if not cr:
+        try:
+            cr = (os.environ['LINES'], os.environ['COLUMNS'])
+        except:
+            cr = (25, 80)
+    return int(cr[1]), int(cr[0])
+
+
+def stdout_supports_unicode():
+    """Whether the output stream can encode fancy characters, such as box-drawing glyphs.
+
+    Please note that this is a completely different question from `sys.stdout.isatty()`, which is
+    what anvi'o asks before it uses colors (see `ttycolors.color_text`) or draws progress bars (see
+    the class `Progress`). Being attached to a terminal has nothing to do with being able to encode
+    a character: a file anvi'o writes to through a pipe holds box-drawing characters perfectly well
+    even though it is not a terminal, while an ASCII terminal would raise a `UnicodeEncodeError` the
+    moment anvi'o tried to print one. So please don't 'fix' this function to use `isatty`.
+
+    Being a bit lax about how the encoding is spelled is intentional: Python reports it as anything
+    from 'utf-8' to 'UTF8' depending on the platform, and it can also be None when stdout has been
+    replaced with something that doesn't bother to declare one.
+    """
+
+    encoding = sys.stdout.encoding or ''
+
+    return encoding.lower().replace('-', '').replace('_', '') == 'utf8'
+
+
+def clear_progress_line():
+    null = '\r' + ' ' * (get_terminal_width())
+    sys.stderr.write(null)
+    sys.stderr.write('\r')
+    sys.stderr.flush()
+
+
 class Progress:
     def __init__(self, verbose=True):
         self.pid = None
         self.verbose = verbose
-        self.terminal_width = None
+        self.terminal_width = get_terminal_width()
         self.is_tty = sys.stdout.isatty()
-
-        self.get_terminal_width()
 
         self.msg = None
         self.current = None
@@ -151,18 +215,10 @@ class Progress:
 
         self.LEN = lambda s: len(s.encode('utf-16-le')) // 2
 
-        if anvio.NO_PROGRESS or anvio.QUIET:
+        # if --no-progress or --quiet parameters were passed, OR, if we are not attached
+        # to a real terminal, turn off progress outputs:
+        if anvio.NO_PROGRESS or anvio.QUIET or not self.is_tty:
             self.verbose = False
-
-
-    def get_terminal_width(self):
-        try:
-            self.terminal_width = max(get_terminal_size()[0], 60)
-        except:
-            # Getting the terminal size failed. It could be for many reasons: they may not have a
-            # screen, they may be running TempleOS, etc. We respond by giving a generous terminal
-            # width so that if they can see it at all, it truncates only the longest update messages.
-            self.terminal_width = 120
 
 
     def new(self, pid, discard_previous_if_exists=False, progress_total_items=None):
@@ -176,7 +232,7 @@ class Progress:
             return
 
         self.pid = '%s %s' % (get_date(), pid)
-        self.get_terminal_width()
+        self.terminal_width = get_terminal_width()
         self.current = None
         self.step = None
         self.progress_total_items = progress_total_items
@@ -221,20 +277,20 @@ class Progress:
 
                 # see a full list of color codes: https://gitlab.com/dslackw/colored
                 if p_length >= break_point:
-                    sys.stderr.write(back.CYAN + fore.BLACK + c[:break_point] + \
-                                     back.GREY_30 + fore.WHITE + c[break_point:end_point] + \
-                                     back.CYAN + fore.CYAN + c[end_point] + \
-                                     back.GREY_50 + fore.LIGHT_CYAN + c[end_point:] + \
-                                     style.RESET)
+                    sys.stderr.write(Back.CYAN + Fore.BLACK + c[:break_point] +
+                                     Back.GREY_30 + Fore.WHITE + c[break_point:end_point] +
+                                     Back.CYAN + Fore.CYAN + c[end_point] +
+                                     Back.GREY_50 + Fore.LIGHT_CYAN + c[end_point:] +
+                                     Style.RESET)
                 else:
-                    sys.stderr.write(back.CYAN + fore.BLACK + c[:break_point - p_length] + \
-                                     back.SALMON_1 + fore.BLACK + p_text + \
-                                     back.GREY_30 + fore.WHITE + c[break_point:end_point] + \
-                                     back.GREY_50 + fore.LIGHT_CYAN + c[end_point:] + \
-                                     style.RESET)
+                    sys.stderr.write(Back.CYAN + Fore.BLACK + c[:break_point - p_length] +
+                                     Back.SALMON_1 + Fore.BLACK + p_text +
+                                     Back.GREY_30 + Fore.WHITE + c[break_point:end_point] +
+                                     Back.GREY_50 + Fore.LIGHT_CYAN + c[end_point:] +
+                                     Style.RESET)
                 sys.stderr.flush()
             else:
-                sys.stderr.write(back.CYAN + fore.BLACK + c + style.RESET)
+                sys.stderr.write(Back.CYAN + Fore.BLACK + c + Style.RESET)
                 sys.stderr.flush()
 
 
@@ -246,10 +302,8 @@ class Progress:
         if not self.verbose:
             return
 
-        null = '\r' + ' ' * (self.terminal_width)
-        sys.stderr.write(null)
-        sys.stderr.write('\r')
-        sys.stderr.flush()
+        clear_progress_line()
+
         self.current = None
         self.step = None
 
@@ -333,6 +387,12 @@ class Run:
         self.verbose = verbose
         self.width = width
 
+        # when True, various output messages may be colored automatically
+        self.autocolor = False
+
+        # learn about the terminal
+        self.terminal_width = get_terminal_width()
+
         self.single_line_prefixes = {0: '',
                                      1: '* ',
                                      2: '    - ',
@@ -356,6 +416,7 @@ class Run:
             self.log(line)
 
         if (self.verbose and not quiet) or (overwrite_verbose and not anvio.QUIET):
+            clear_progress_line()
             try:
                 sys.stderr.write(line)
             except:
@@ -406,25 +467,35 @@ class Run:
         elif isinstance(value, int):
             value = pretty_print(value)
 
+        if self.autocolor and value in mc_color_dict:
+            mc = mc_color_dict[value]
+
         label = constants.get_pretty_name(key)
 
         info_line = "%s%s %s: %s\n%s" % ('\n' * nl_before, c(label, lc),
                                          '.' * (self.width - len(label)),
                                          c(str(value), mc), '\n' * nl_after)
         if align_long_values:
-            terminal_width = get_terminal_size()[0]
-            wrap_width = terminal_width - self.width - 3
-            wrapped_value_lines = textwrap.wrap(value, width=wrap_width, break_long_words=False, break_on_hyphens=False)
-            if len(wrapped_value_lines) == 0:
-                aligned_value_str = value
-            else:
-                aligned_value_str = wrapped_value_lines[0]
-                for line in wrapped_value_lines[1:]:
-                    aligned_value_str += "\n %s  %s" % (' ' * self.width, line)
+            wrap_width = self.terminal_width - self.width - 3
 
-            info_line = "%s%s %s: %s\n%s" % ('\n' * nl_before, c(label, lc),
-                                             '.' * (self.width - len(label)),
-                                             c(str(aligned_value_str), mc), '\n' * nl_after)
+            if wrap_width < 40:
+                # the info is way too long and the terminal is way too tiny
+                # to wrap anything. so we will give up here, and continue
+                # with the existing `info_line` even if we are asked to
+                # `align_long_values`
+                pass
+            else:
+                wrapped_value_lines = textwrap.wrap(value, width=wrap_width, break_long_words=False, break_on_hyphens=False)
+                if len(wrapped_value_lines) == 0:
+                    aligned_value_str = value
+                else:
+                    aligned_value_str = wrapped_value_lines[0]
+                    for line in wrapped_value_lines[1:]:
+                        aligned_value_str += "\n %s  %s" % (' ' * self.width, line)
+
+                info_line = "%s%s %s: %s\n%s" % ('\n' * nl_before, c(label, lc),
+                                                 '.' * (self.width - len(label)),
+                                                 c(str(aligned_value_str), mc), '\n' * nl_after)
 
         if progress:
             progress.reset()
@@ -436,7 +507,7 @@ class Run:
 
 
     def info_single(self, message, overwrite_verbose=False, mc='yellow', nl_before=0, nl_after=0, cut_after=80, level=1, pretty_indentation=True, progress=None):
-        if isinstance(message, str):
+        if isinstance(message, str) and pretty_indentation:
             message = remove_spaces(message)
 
         if level not in self.single_line_prefixes:
@@ -459,7 +530,47 @@ class Run:
             if progress.msg and progress.pid:
                 progress.update(progress.msg)
         else:
-            self.write(message_line, overwrite_verbose=False)
+            self.write(message_line, overwrite_verbose=overwrite_verbose)
+
+
+    def section(self, section_header, lc='green', bgc=Back.GREY_93, fgc=Fore.BLACK, overwrite_verbose=False, nl_before=2, nl_after=1, progress=None):
+        """Print a major section header to help the user distinguish major steps of an analysis.
+
+        When `bgc` is set (a background color from `colored.Back`), the header is drawn as a filled
+        block of color, where `fgc` (from `colored.Fore`) sets the text color, and `lc` is ignored.
+        Setting `bgc` to None falls back to drawing the header between two colored `=` rules using
+        the tty color `lc`.
+        """
+
+        if isinstance(section_header, str):
+            section_header = remove_spaces(section_header)
+
+        terminal_width = get_terminal_width()
+
+        # the text of the header is wrapped at a comfortable reading width regardless of how wide the
+        # terminal is, but a block of background color is filled all the way to the edge of it
+        wrap_width = min(terminal_width, 80)
+        separator = '=' * wrap_width
+        header_lines = ['  %s' % line for line in textwrap.fill(str(section_header), wrap_width - 4, subsequent_indent='  ').split('\n')]
+
+        if bgc and sys.stdout.isatty():
+            # each line is padded to the full width of the terminal and reset individually so the
+            # block spans the entire line, and does not bleed into anything that comes after it
+            block = ['', *header_lines, '']
+            output = '%s%s\n%s' % ('\n' * nl_before,
+                                   '\n'.join([bgc + fgc + line.ljust(terminal_width) + Style.RESET for line in block]),
+                                   '\n' * nl_after)
+        else:
+            output = c("%s%s\n\n%s\n\n%s\n%s" % ('\n' * nl_before, separator, '\n'.join(header_lines),
+                                                separator, '\n' * nl_after), lc)
+
+        if progress:
+            progress.clear()
+            self.write(output, overwrite_verbose=overwrite_verbose)
+            if progress.msg and progress.pid:
+                progress.update(progress.msg)
+        else:
+            self.write(output, overwrite_verbose=overwrite_verbose)
 
 
     def warning(self, message, header='WARNING', lc='red', raw=False, overwrite_verbose=False, nl_before=0, nl_after=0, progress=None):
@@ -702,7 +813,7 @@ class Timer:
 
         for unit in format_order:
             if unit not in unit_hierarchy:
-                raise TerminalError('Timer.format_time :: \'%s\' is not a valid unit. Use any of %s.'\
+                raise TerminalError('Timer.format_time :: \'%s\' is not a valid unit. Use any of %s.'
                                      % (unit, ', '.join(unit_hierarchy)))
 
         # calculate the value for each unit (e.g. 'seconds', 'days', etc) found in fmt
@@ -871,7 +982,7 @@ def time_program(program_method):
     TimeCode_params = {
         'success_msg': '%s took ' % program_name,
         'failure_msg': '%s encountered an error after ' % program_name,
-        'suppress_first': 3, # avoid clutter when program finishes or fails within 3 seconds
+        'suppress_first': 1, # avoid clutter when program finishes or fails within 1 seconds
     }
 
     def wrapper(*args, **kwargs):
@@ -1022,31 +1133,6 @@ def tabulate(*args, **kwargs):
 
 def get_date():
     return time.strftime("%d %b %y %H:%M:%S", time.localtime())
-
-
-def get_terminal_size():
-    """function was taken from http://stackoverflow.com/a/566752"""
-    def ioctl_GWINSZ(fd):
-        try:
-            cr = struct.unpack('hh', fcntl.ioctl(fd, termios.TIOCGWINSZ,
-        '1234'))
-        except:
-            return None
-        return cr
-    cr = ioctl_GWINSZ(0) or ioctl_GWINSZ(1) or ioctl_GWINSZ(2)
-    if not cr:
-        try:
-            fd = os.open(os.ctermid(), os.O_RDONLY)
-            cr = ioctl_GWINSZ(fd)
-            os.close(fd)
-        except:
-            pass
-    if not cr:
-        try:
-            cr = (os.environ['LINES'], os.environ['COLUMNS'])
-        except:
-            cr = (25, 80)
-    return int(cr[1]), int(cr[0])
 
 
 class Logger:

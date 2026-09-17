@@ -1,16 +1,10 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 
 """Lots of under-the-rug, operational garbage in here. Run. Run away."""
 
-anvio_version = '7.1-dev'
-anvio_codename = 'hope' # after Hope E. Hopps, https://sivb.org/awards/student-awards/hope-e-hopps-award.html
-                        # see the release notes for details: https://github.com/merenlab/anvio/releases/tag/v7
-
-major_python_version_required = 3
-minor_python_version_required = 7
+from anvio.version import anvio_version, anvio_codename, major_python_version_required, minor_python_version_required, get_versions
 
 import sys
+import inspect
 import platform
 
 # make sure anvi'o runs in the right Python environment:
@@ -28,14 +22,12 @@ try:
                          f"    Python version anvi'o wants ..........: {major_python_version_required}.{minor_python_version_required}.*\n\n")
 
         if anvio_version.endswith('dev'):
-            sys.stderr.write("Those who follow the active development branch of anvi'o (like \n"
-                             "yourself) are among our most important users as they help us \n"
-                             "find and address bugs before they can make their way into a stable \n"
-                             "release. Thus, we are extra sorry for this inconvenience :/ But \n"
-                             "the change in the required Python version (which must happened \n"
-                             "after you started tracking the active development branch) \n"
-                             "requires you to get rid of your current anvi'o enviroment, and \n"
-                             "setup a new one using the most up-to-date instructions here:\n\n"
+            sys.stderr.write("Those who follow the active development branch of anvi'o (like yourself) are among our most important \n"
+                             "users of the platform as they help us find and address bugs before they can make their way into a stable \n"
+                             "release. Thus, we are extra sorry for this inconvenience :/ But it seems there was a big change in the \n"
+                             "main branch, and the required version of Python is no longer compatible with your current conda \n"
+                             "environment :/ This means, you need to get rid of your current anvio-dev conda enviroment, and setup a \n"
+                             "new one following the most up-to-date installation instructions for anvio-dev here:\n\n"
                              "    https://anvio.org/install/#5-follow-the-active-development-youre-a-wizard-arry\n\n"
                              "Thank you for your patience and understanding.\n\n")
         else:
@@ -52,12 +44,6 @@ except Exception:
 import os
 import json
 import copy
-
-from tabulate import tabulate
-
-# yes, this library is imported but never used, but don't remove it
-# unless you want to explode `bottle`:
-import pkg_resources
 
 # very important variable to determine which help docs are relevant for
 # this particlar anvi'o environment
@@ -77,6 +63,9 @@ DEBUG_AUTO_FILL_ANVIO_DBS = '--debug-auto-fill-anvio-dbs' in sys.argv
 USER_KNOWS_IT_IS_NOT_A_GOOD_IDEA = '--I-know-this-is-not-a-good-idea' in sys.argv
 DOCS_PATH = os.path.join(os.path.dirname(__file__), 'docs')
 TMP_DIR = None
+# global args that we can set internally as needed
+RETURN_ALL_FUNCTIONS_FROM_SOURCE_FOR_EACH_GENE = False  # set to True if you want all functional annotations from a given annotation source
+                                                        # instead of the best hit per gene
 
 # if the user wants to use a non-default tmp directory, we set it here
 if '--tmp-dir' in sys.argv:
@@ -98,7 +87,7 @@ if '--tmp-dir' in sys.argv:
         os.environ['TMPDIR'] = TMP_DIR
     except Exception as e:
         print("OSError: ", e)
-        sys.exit()
+        sys.exit(1)
 
 def P(d, dont_exit=False):
     """Poor man's debug output printer during debugging."""
@@ -109,8 +98,63 @@ def P(d, dont_exit=False):
         sys.exit()
 
 
+def SHOW_CALLER(context="", and_exit=False, show_full_paths=False):
+    """Helper function to debug where a given line in the code was called from.
+
+    Simply include anvio.SHOW_CALLER() anywhere in the code, and follow the printed
+    debug information.
+
+    For instance, if I add the following line to the `__init__()` function in
+    `ContigsDatabase` class in `dbops.py`,
+
+    >>> anvio.SHOW_CALLER(context="contigs-db generation", and_exit=True, show_full_paths=True)
+
+    Then running `anvi-gen-contigs-db` on any FASTA file will print the
+    following debug output and exit (as per `and_exit=True`):
+
+        Reached 'contigs-db generation' from  '/Users/meren/github/anvio/anvio/cli/gen_contigs_database.py:31' that implements 'main()'
+
+    Since this function is using `print()` statements, neither Run or Progress
+    configurations, nor context reached through multi-threading can stop it :)
+    """
+
+    # Go up the stack: 0=get_caller_info, 1=Progress method, 2=actual caller
+    frame = inspect.currentframe()
+
+    if context:
+        context = f"Reached '{context}' from "
+    else:
+        context = "Reached here from "
+
+    try:
+        # skip our own frame and the Progress method frame
+        caller_frame = frame.f_back.f_back
+        if caller_frame:
+            filename = caller_frame.f_code.co_filename
+            line_number = caller_frame.f_lineno
+            function_name = caller_frame.f_code.co_name
+
+            if show_full_paths:
+                pass
+            else:
+                # get just the filename without full path for cleaner output
+                filename = os.path.basename(filename)
+
+            print(f"{context} '{filename}:{line_number}' that implements '{function_name}()'")
+        else:
+            print("{context} an unresolvable context :/")
+    finally:
+        # avoid reference cycles
+        del frame
+
+    if and_exit:
+        sys.exit()
+
+
 def TABULATE(table, header, numalign="right", max_width=0):
     """Encoding-safe `tabulate`"""
+
+    from tabulate import tabulate
 
     tablefmt = "fancy_grid" if sys.stdout.encoding == "UTF-8" else "grid"
     table = tabulate(table, headers=header, tablefmt=tablefmt, numalign=numalign)
@@ -148,11 +192,18 @@ D = {
              'required': True,
              'help': "Anvi'o pan database"}
                 ),
+    'pan-or-pan-graph-db': (
+            ['-p', '--pan-or-pan-graph-db'],
+            {'metavar': "PAN_OR_PAN_GRAPH_DB",
+             'required': True,
+             'help': "An anvi'o pan-db or pan-graph-db. Which one it is is worked out from the database "
+                     "itself, so either may be given here."}
+                ),
     'pan-or-profile-db': (
             ['-p', '--pan-or-profile-db'],
             {'metavar': "PAN_OR_PROFILE_DB",
              'required': True,
-             'help': "Anvi'o pan or profile database (and even genes database in appropriate contexts)."}
+             'help': "An anvi'o pan-db or profile-db (and even genes-db or pan-graph-db in appropriate contexts)."}
                 ),
     'genomes-storage': (
             ['-g', '--genomes-storage'],
@@ -184,6 +235,14 @@ D = {
                      "You can provide these names as a comma-separated list of names, or you can put them in a file, "
                      "where you have a single genome name in each line, and provide the file path."}
                 ),
+    'genomes-reverse': (
+            ['-R', '--genome-reverse'],
+            {'metavar': "GENOME_NAMES",
+             'required': False,
+             'help': "Genome names to 'reverse'. You can use this parameter to choose the genomes whose synteny you want to reverse. "
+                     "You can provide these names as a comma-separated list of names, or you can put them in a file, "
+                     "where you have a single genome name in each line, and provide the file path."}
+                ),
     'blank-profile': (
             ['--blank-profile'],
             {'default': False,
@@ -198,6 +257,12 @@ D = {
             {'metavar': 'CONTIGS_DB',
              'required': True,
              'help': "Anvi'o contigs database generated by 'anvi-gen-contigs-database'"}
+                ),
+    'trnaseq-contigs-db': (
+            ['-t', '--trnaseq-contigs-db'],
+            {'metavar': 'TRNASEQ_CONTIGS_DB',
+             'required': True,
+             'help': "Anvi'o `trnaseq`-variant contigs database generated by 'anvi-merge-trnaseq'."}
                 ),
     'runinfo': (
             ['-r', '--runinfo'],
@@ -262,6 +327,11 @@ D = {
                      "for more info. Also you shouldn't hesitate to try to find the right file format until you get "
                      "it working. There are stringent checks on this file, and you will not break anything while trying!."}
                 ),
+    'collection': (
+            ['--collection'],
+            {'metavar': 'COLLECTION-TXT',
+             'help': "A TAB-delimited file with two columns and no header to associate each item with a bin."}
+                ),
     'split-length': (
             ['-L', '--split-length'],
             {'metavar': 'INT',
@@ -286,19 +356,19 @@ D = {
                      "analyses is 4, historically. Although tetra-nucleotide frequencies seem to offer the "
                      "the sweet spot of sensitivity, information density, and manageable number of dimensions "
                      "for clustering approaches, you are welcome to experiment (but maybe you should leave "
-                     "it as is for your first set of analyses)."}
+                     "it as is for your first set of analyses). Note that the maximum k-mer size is 5 (unless you "
+                     "can increase the column limit in `sqlite3` to 32k, in which case the max is 7)."}
                 ),
     'prodigal-translation-table': (
             ['--prodigal-translation-table'],
             {'metavar': 'INT',
              'default': None,
-             'help': "This is a parameter to pass to the Prodigal for a specific translation table. This parameter "
+             'help': "This is a parameter to pass to the Pyrodigal-gv for a specific translation table. This parameter "
                      "corresponds to the parameter `-g` in Prodigal, the default value of which is 11 (so if you do "
-                     "not set anything, it will be set to 11 in Prodigal runtime. Please refer to the Prodigal "
+                     "not set anything, it will be set to 11 in Pyrodigal-gv runtime. Please refer to the Prodigal "
                      "documentation to determine what is the right translation table for you if you think you need "
                      "it.)"}
                 ),
-
     'skip-gene-calling': (
             ['--skip-gene-calling'],
             {'default': False,
@@ -306,6 +376,27 @@ D = {
              'help': "By default, generating an anvi'o contigs database includes the identification of open reading "
                      "frames in contigs by running a bacterial gene caller. Declaring this flag will by-pass that "
                      "process. If you prefer, you can later import your own gene calling results into the database."}
+                ),
+    'prodigal-single-mode': (
+            ['--prodigal-single-mode'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "By default, anvi'o will use pyrodigal-gv for gene calling (unless you skipped gene calling, or provided "
+                     "anvi'o with external gene calls). One of the flags anvi'o includes in pyrodigal-gv run is `-p meta`, which "
+                     "optimizes pyrodigal-gv's ability to identify genes in metagenomic assemblies. In some rare cases, for a "
+                     "given set of contigs pyrodigal-gv will yield a segmentation fault error due to one or more genes in your "
+                     "collections will confuse the program when it is used with the `-p meta` flag. While anvi'o developers "
+                     "are not quite sure under what circumstances this happens, we realized that removal of this flag often "
+                     "solves this issue. If you are dealing with such cyrptic errors, the inclusion of `--skip-prodigal-meta-flag` "
+                     "will instruct anvi'o to run pyrodigal-gv without the `-meta` flag, and may resolve this issue for you."}
+                ),
+    'full-gene-calling-report': (
+            ['--full-gene-calling-report'],
+            {'metavar': 'FILE',
+             'default': None,
+             'help': "When anvi'o is done with gene calling using pyrodigal, it only stores some data about individual gene "
+                     "calls. Using this parameter you can pass an output file to report most comprehensive data on gene calls "
+                     "as a TAB-delimited text file with gene caller ids matching to those that are stored in the contigs-db."}
                 ),
     'remove-partial-hits': (
             ['--remove-partial-hits'],
@@ -403,21 +494,28 @@ D = {
                 ),
     'bams-and-profiles': (
             ['-P', '--bams-and-profiles'],
-            {'metavar': 'FILE_PATH',
+            {'metavar': 'BAMS-AND-PROFILES-FILE',
              'help': "A four-column TAB-delimited flat text file. The header line must contain these columns: 'name', "
                      "'contigs_db_path', 'profile_db_path', and 'bam_file_path'. See the profiles-and-bams.txt artifact "
                      "for the details of the file."}
                 ),
+    'pre-computed-inversions': (
+            ['--pre-computed-inversions'],
+            {'metavar': 'INVERSIONS-FILE',
+             'help': "A TAB-delimited file that lists sample-specific or consensus inversions identified by the program "
+                     "`anvi-report-inversions`."}
+                ),
     'gene-caller': (
             ['--gene-caller'],
             {'metavar': 'GENE-CALLER',
-             'default': constants.default_gene_caller,
-             'help': f"The gene caller to utilize. Anvi'o supports multiple gene callers, and some operations (including this one) "
-                     f"requires an explicit mentioning of which one to use. The default {constants.default_gene_caller} is but it "
-                     f"will not be enough if you were experiencing your rebelhood as you should, and have generated your contigs "
-                     f"database with `--external-gene-callers` or something. Also, some HMM collections may add new gene calls "
-                     f"into a given contigs database as an ad-hoc fashion, so if you want to see all the options available to you "
-                     f"in a given contigs database, please run the program `anvi-db-info` and take a look at the output."}
+             'default': None,
+             'help': "The gene caller to utilize. Anvi'o supports multiple gene callers, and some operations (including this one) "
+                     "may require an explicit mentioning of which one to use. The default gene caller is identified automatically "
+                     "in most cases (based on whether the most frequent gene calls match to a known gene caller in anvi'o), but if "
+                     "you have a contigs-db generated with `--external-gene-callers` or something, you may have to pay extra "
+                     "attention here. Also, some HMM collections may add new gene calls into a given contigs-db as an ad-hoc fashion, "
+                     "so if you want to see all the options available to you in a given contigs database, please run the program "
+                     "`anvi-db-info` and take a look at the output."}
                 ),
     'list-gene-callers': (
             ['--list-gene-callers'],
@@ -504,6 +602,26 @@ D = {
                      "codon frequencies opens doors to powerful evolutionary insights in downstream analyses, due to its "
                      "computational complexity, this feature comes 'off' by default. Using this flag you can rise against the "
                      "authority, as you always should, and make anvi'o profile codons."}
+                ),
+    'skip-edges': (
+            ['--skip-edges'],
+            {'default': 0,
+             'type': int,
+             'metavar': 'NUM NUCLEOTIDES',
+             'choices': range(0, 51),
+             'help': "By default, anvi'o will report variable nucleotides and their allele frequencies from any nucleotide ."
+                     "position in a given short read found in the BAM file. Although, there are some applications where the "
+                     "observed variation in short reads will depend on the location of the nucleotide positions in the read. "
+                     "For instance, in ancient DNA sequencing, the start and the end of short reads are often suffer from "
+                     "DNA damage, leading to an increased number of single-nucleotide variants that emerge from the edges of "
+                     "short reads when they are aligned to a reference. This parameter offers a means to ameliorate the "
+                     "inflation of SNVs due to biases associated with short-read edges by enabling the user to ask anvi'o "
+                     "to ignore a few number of nucleotides from the beginning and the end of short reads as they're being "
+                     "profiled. For instance, a parameter of `5` will make sure that the mismatches of a given read to the "
+                     "reference sequence at the first and the last 5 nucleotides will not be reported in the variability "
+                     "table. Please note that the coverage data will not be impacted by the use of this parameter -- "
+                     "only what is reported as variants will be impacted, decreasing the impact of noise in specific "
+                     "applications."}
                 ),
     'drop-previous-annotations': (
             ['--drop-previous-annotations'],
@@ -626,6 +744,14 @@ D = {
                      "A file name must be provided. To learn more about how the functional occurrence is computed, please "
                      "refer to the tutorial."}
                 ),
+    'qlambda': (
+            ['--qlambda'],
+            {'default': None,
+             'metavar': 'NUM',
+             'type': float,
+             'help': "If you want to set the maximum lambda value for q-value estimation, provide a fraction between "
+                     "0.05 and 1."}
+                ),
     'table': (
             ['--table'],
             {'metavar': 'TABLE_NAME',
@@ -698,7 +824,21 @@ D = {
             ['-m', '--metagenome-mode'],
             {'default': False,
              'action': 'store_true',
-             'help': "Treat a given contigs database as a metagenome rather than treating it as a single genome."}
+             'help': "Treat a given contigs database as an unbinned metagenome rather than "
+                     "treating it as a single genome."}
+                ),
+    'per-contig-estimates': (
+            ['--per-contig-estimates'],
+            {'default': False,
+             'action': 'store_true',
+             'dest': 'metagenome_mode',
+             'help': "Treat each contigs database as an unbinned metagenome rather than treating it as a single "
+                     "genome, and estimate metabolism for each contig independently rather than for the (meta)genome "
+                     "as a whole. Since we don't know which contigs go together, we'll estimate metabolism for each "
+                     "contig independently. This flag is compatible with individual contigs databases, external genomes, "
+                     "or internal genomes input. However, please note that it can be resource-intensive (particularly with "
+                     " memory). It is therefore NOT recommended to combine this flag with --matrix-format or "
+                     "--get-raw-data-as-json when analyzing very large metagenomes."}
                 ),
     'scg-name-for-metagenome-mode': (
             ['-S','--scg-name-for-metagenome-mode'],
@@ -789,6 +929,16 @@ D = {
              'action': 'store_true',
              'help': "When this flag is declared, anvi'o will go back to the profile database to learn coverage "
                      "statistics of single-copy core genes for which we have taxonomy information."}
+                ),
+    'presence-absence-only': (
+            ['--presence-absence-only'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "When this flag is declared, anvi'o will report only binary presence/absence information for "
+                     "each taxon rather than the number of times each SCG was observed. This is particularly useful "
+                     "when working with external genomes files to generate matrix outputs, where raw SCG frequencies "
+                     "may be difficult to interpret. If you use this flag together with `--compute-scg-coverages` "
+                     "will make anvi'o disappoint."}
                 ),
     'compute-anticodon-coverages': (
             ['--compute-anticodon-coverages'],
@@ -881,11 +1031,20 @@ D = {
             ['--cog-version'],
             {'default': None,
              'type': str,
-             'help': "COG version. The default is the latest version, which is COG20, meaning that anvi'o will "
-                     "use the NCBI's 2020 release of COGs to setup the database and run it on contigs databases. "
-                     "There is also an older version of COGs from 2014. If you would like anvi'o to work with that "
-                     "one, please use COG14 as a parameter. On a single computer you can have both, and on a single "
-                     "contigs database you can run both. Cool and confusing. The anvi'o way."}
+             'help': "COG version. The default is the latest version, which is COG24, meaning that anvi'o will "
+                     "use the NCBI's 2024 release of COGs to setup the database and run it on contigs databases. "
+                     "Alternatively you can pass any of these as a parameter: 'COG20' (2020 release of the database), "
+                     "or 'COG14' (the 2014 release of the database). You can have multiple databases on your "
+                     "computer, and you can run multiple of them on a single contigs-db file. Cool and confusing. "
+                     "The anvi'o way."}
+                ),
+    'globdb-data-dir': (
+            ['--globdb-data-dir'],
+            {'default': None,
+             'type': str,
+             'help': "The directory path for your GlobDB database setup. Anvi'o will try to use the "
+                     "default path if you do not specify anything. Alternatively you can set the "
+                     "environment variable ANVIO_GLOBDB_DATA_DIR to point to a custom location."}
                 ),
     'pfam-data-dir': (
             ['--pfam-data-dir'],
@@ -942,6 +1101,14 @@ D = {
              'help': "The directory path for your KEGG setup, which will include things like "
                      "KOfam profiles, KEGG MODULE data, and KEGG BRITE data. Anvi'o will try "
                      "to use the default path if you do not specify anything."}
+                ),
+    'modelseed-data-dir': (
+            ['--modelseed-data-dir'],
+            {'default': None,
+             'metavar': 'DIR_PATH',
+             'type': str,
+             'help': "The directory path for your ModelSEED Biochemistry setup. Anvi'o will try to use "
+                     "the default path if you do not specify anything."}
                 ),
     'user-modules': (
             ['-u', '--user-modules'],
@@ -1025,37 +1192,50 @@ D = {
                      "you will not have the most up-to-date version of KEGG for your annotations, metabolism "
                      "estimations, or any other downstream uses of this data. If that is going to be a problem for you, "
                      "do not fear - you can provide this flag to tell anvi'o to download the latest, freshest data directly "
-                     "from KEGG's REST API and set it up into an anvi'o-compatible database."}
+                     "from KEGG's REST API and set it up into anvi'o-compatible files."}
                 ),
     'only-download': (
             ['--only-download'],
             {'default': False,
              'action': 'store_true',
              'help': "You want this program to only download data from KEGG, and then stop. It will not "
-                     "make a modules database. (It would be a *very* good idea for you to specify a "
-                     "data directory using --kegg-data-dir in this case, so that you can find the resulting "
-                     "data easily and avoid messing up any data in the default KEGG directory. But you are "
-                     "of course free to do whatever you want.). Note that KOfam profiles will still be "
-                     "processed with `hmmpress` if you choose this option."}
+                     "process the data (ie, into organized HMMs or a modules database). (It would be a "
+                     "*very* good idea for you to specify a data directory using --kegg-data-dir in this "
+                     "case, so that you can find the resulting data easily and avoid messing up any data "
+                     "in the default KEGG directory. But you are of course free to do whatever you want.)"}
              ),
-    'only-database': (
-            ['--only-database'],
+    'only-processing': (
+            ['--only-processing'],
             {'default': False,
              'action': 'store_true',
-             'help': "You already have all the KEGG data you need on your computer. Perhaps you even got it from "
+             'help': "You already have all the KEGG data you need on your computer. Probably you even got it from "
                      "this program, using the --only-download option. We don't know. What matters is that you don't "
-                     "need anything downloaded, you just want this program to setup a modules database from that "
-                     "existing data. Good. We can do that if you provide this flag (and probably also the --kegg-data-dir "
+                     "need anything downloaded, you just want this program to process that "
+                     "existing data. Good. We can do that if you provide this flag (and hopefully also the --kegg-data-dir "
                      "in which said data is located)."}
+             ),
+    'include-nt-KOs': (
+            ['--include-nt-KOs'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "'No-threshold KOs', or 'nt-KOs' are what we call KEGG Orthlogs that KEGG does not provide a bit score threshold for. "
+                     "If you want to include these protein families in your annotations and downstream analyses, then "
+                     "you can use this flag. Anvi'o does something very basic to estimate a bit score threshold for "
+                     "annotating these KOs, which is (1) to download the KEGG GENES sequences associated with each family, "
+                     "(2) to build a new HMM from these GENES (since KEGG GENES updates with new sequences faster than KOfam "
+                     "updates its models), (3) to run HMMER of each new model against the KO's associated sequences, and (4) "
+                     "to take the minimum bit score of those hits as the bit score threshold for the KO. Downstream, we use "
+                     "the anvi'o-generated models to annotate these KO families with their estimated bit score thresholds."}
              ),
     'kegg-snapshot': (
             ['--kegg-snapshot'],
             {'default': None,
              'type': str,
              'metavar': 'RELEASE_NUM',
-             'help': "If you are particularly interested in an earlier snapshot of KEGG that anvi'o knows about, you can set it here. "
-                     "Otherwise anvi'o will always use the latest snapshot it knows about, which is likely to be the one associated with "
-                     "the current release of anvi'o."}
+             'help': "The default behavior of this program is to download a pre-processed snapshot of data "
+                     "from KEGG. If you are particularly interested in an earlier snapshot of KEGG that anvi'o "
+                     "knows about, you can set it here. Otherwise anvi'o will always use the latest snapshot "
+                     "it knows about, which is likely to be the one associated with the current release of anvi'o."}
                 ),
     'hide-outlier-SNVs': (
             ['--hide-outlier-SNVs'],
@@ -1079,18 +1259,18 @@ D = {
                      "but if you are using this program to scan a very large number of HMMs, hmmsearch might "
                      "be a better choice for performance. For this reason, hmmsearch is the default in operations like "
                      "anvi-run-pfams and anvi-run-kegg-kofams. See this article for a discussion on the performance "
-                     "of these two programs: https://cryptogenomicon.org/2011/05/27/hmmscan-vs-hmmsearch-speed-the-numerology/"}
+                     "of these two programs: http://cryptogenomicon.org/hmmscan-vs-hmmsearch-speed-the-numerology.html"}
                 ),
     'hmm-source': (
             ['--hmm-source'],
-            {'metavar': 'SOURCE NAME',
+            {'metavar': 'HMM_ANNOTATION_SOURCE',
              'default': None,
              'help': "Use a specific HMM source. You can use '--list-hmm-sources' flag to see "
                      "a list of available resources. The default is '%(default)s'."}
                 ),
     'hmm-sources': (
             ['--hmm-sources'],
-            {'metavar': 'SOURCE NAME',
+            {'metavar': 'HMM_ANNOTATION_SOURCE[S]',
              'help': "Get sequences for a specific list of HMM sources. You can list one or more "
                      "sources by separating them from each other with a comma character (i.e., "
                      "'--hmm-sources source_1,source_2,source_3'). If you would like to see a list "
@@ -1103,16 +1283,22 @@ D = {
              'action': 'store_true',
              'help': "List available HMM sources in the contigs database and quit."}
                 ),
+    'list-contig-classification-sources': (
+            ['-l', '--list-contig-classification-sources'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "List available contig classification sources in the contigs database and quit."}
+                ),
     'annotation-source': (
             ['--annotation-source'],
-            {'metavar': 'SOURCE NAME',
+            {'metavar': 'FUNCTION_ANNOTATION_SOURCE',
              'default': None,
              'help': "Get functional annotations for a specific annotation source. You can use the flag "
                      "'--list-annotation-sources' to learn about what sources are available."}
                 ),
     'annotation-sources': (
             ['--annotation-sources'],
-            {'metavar': 'SOURCE NAME[S]',
+            {'metavar': 'FUNCTION_ANNOTATION_SOURCE[S]',
              'default': None,
              'help': "Get functional annotations for a specific list of annotation sources. You "
                      "can specify one or more sources by separating them from each other with a comma "
@@ -1138,6 +1324,13 @@ D = {
                      "functions rather than actual functions? We can't. But we have this flag here so you can "
                      "instruct anvi'o to listen to you and not to us."}
                 ),
+    'also-report-accession-ids': (
+            ['--also-report-accession-ids'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "When used, this flag will instruct anvi'o to also report the function accession ids "
+                     "in a new column, in addition to function name in the output file."}
+                ),
     'aggregate-using-all-hits': (
             ['--aggregate-using-all-hits'],
             {'default': False,
@@ -1153,6 +1346,23 @@ D = {
                      "different bins). Thus, when working on functional enrichment analyses or displaying functions "
                      "anvi'o will only use the best hit for any gene that has multiple hits by default. But you can turn "
                      "that behavior off explicitly and show anvi'o who is the boss by using this flag."}
+                ),
+    'add-per-population-copy-number': (
+            ['--add-per-population-copy-number'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Request an additional output matrix that reports the per-population copy number (PPCN) of each "
+                     "function in every metagenomic assembly (or long-read metagenome). anvi'o divides the frequency of a "
+                     "function in a given assembly by the number of populations estimated to be present in that same "
+                     "assembly (estimated from single-copy core genes: the mode of the number of hits to the single-copy "
+                     "core genes of each domain, summed across Bacteria, Archaea, and Eukarya, just like "
+                     "`anvi-display-contigs-stats` does). This normalization is useful for metagenomic assemblies, where the "
+                     "raw frequency of a function scales with the number of populations in the assembly and is therefore "
+                     "not comparable across samples of vastly different community sizes. It follows the per-population copy "
+                     "number normalization introduced by Iva Veseli (Veseli et al. 2025). It requires that your "
+                     "contigs databases have been annotated with single-copy core genes via `anvi-run-hmms`, and it works "
+                     "only with an external-genomes file (`-e`), since population normalization is meaningful for whole "
+                     "metagenomic assemblies but not for individual genomes or a genomes storage database."}
                 ),
 
     'include-gc-identity-as-function': (
@@ -1192,6 +1402,24 @@ D = {
                      "the gene names that appear multiple times, and remove all but the one with the lowest e-value. Good "
                      "for whenever you really need to get only a single copy of single-copy core genes from a genome bin."}
                 ),
+    'return-best-hit-per-contig': (
+            ['--return-best-hit-per-contig'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Similar to `--return-best-hit`, but resolves ties at the contig level. If a contig has multiple hits "
+                     "for the same gene name and HMM source, only the hit with the lowest e-value will be kept. Please be "
+                     "CAREFUL using this flag, as it may remove legitimate copies of genes that are meant to be multi-copy, "
+                     "such as transfer RNAs, etc, and its behavior will be dependent on the nature of the HMM source being used."
+             }
+                ),
+    'return-all-function-hits-for-each-gene': (
+            ['--return-all-function-hits-for-each-gene'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Any given function annotation source may provide more than one annotation for a given gene. Using this flag "
+                     "will instruct anvi'o to report all hits, even if the default behavior is to report only the most "
+                     " statistically significant one."}
+                ),
     'unique-genes': (
             ['--unique-genes'],
             {'default': False,
@@ -1222,6 +1450,13 @@ D = {
                      "that number of genomes, it simply will not be reported. This is especially useful for phylogenomic "
                      "analyses, where you may want to only focus on genes that are prevalent across the set of genomes "
                      "you wish to analyze."}
+                ),
+    'gene-clusters-txt': (
+            ['--gene-clusters-txt'],
+            {'metavar': 'FILE PATH',
+             'help': "A three-column TAB-delimited file that associates genes across genomes with one another as 'gene clusters' "
+                     "for DIY pangenomics 😬 See https://anvio.org/help/main/artifacts/gene-clusters-txt/ for details "
+                     "of the file format."}
                 ),
     'max-num-gene-clusters-missing-from-genome': (
             ['--max-num-gene-clusters-missing-from-genome'],
@@ -1272,7 +1507,7 @@ D = {
              'metavar': 'INTEGER',
              'help': "This filter will remove gene clusters from your report. If you say '--max-num-genes-from-each-genome 1', "
                      "every gene cluster that has more than one gene from any genome that contributes to it will be removed "
-                     "from your analysis. This could be useful to remove gene clusters with paralogs from your report for "
+                     "from your analysis. This could be useful to remove gene clusters with multi-copy genes from your report for "
                      "appropriate phylogenomic analyses. For instance, using '--max-num-genes-from-each-genome 1' and "
                      "'min-num-genomes-gene-cluster-occurs X' where X is the total number of your genomes, would give you the "
                      "single-copy gene clusters in your pan genome."}
@@ -1354,6 +1589,20 @@ D = {
              'type': str,
              'help': "Characters to separate things (the default is whatever is most suitable)."}
                 ),
+    'ignore-genes-longer-than': (
+            ['--ignore-genes-longer-than'],
+            {'metavar': 'MAX_LENGTH',
+             'default': 0,
+             'type': int,
+             'help': "In some cases the gene calling step can identify open reading frames that span across extremely long "
+                     "stretches of genomes. Such mistakes can lead to downstream issues, especially when concatenate flag "
+                     "is used, including failure to align genes. This flag allows anvi'o to ignore extremely long gene calls to "
+                     "avoid unintended issues (i.e., during phylogenomic analyses). If you use this flag, please carefully "
+                     "examine the output messages from the program to see which genes are removed from the analysis. "
+                     "Please note that the length parameter considers the nucleotide lenght of the open reading frame, "
+                     "even if you asked for amino acid sequences to be returned. Setting this parameter to small values, "
+                     "such as less than 10000 nucleotides may lead to the removal of genuine genes, so please use it carefully."}
+                ),
     'align-with': (
             ['--align-with'],
             {'metavar': 'ALIGNER',
@@ -1409,11 +1658,27 @@ D = {
             {'metavar': 'SEARCH_TERMS',
              'help': "Search terms. Multiple of them can be declared separated by a delimiter (the default is a comma)."}
                 ),
+    'case-sensitive': (
+            ['--case-sensitive'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "When declared, anvi'o will perform a search that is case sensitive."}
+                ),
+    'exact-match': (
+            ['--exact-match'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "By default, anvi'o will search for a given string in anywhere within function description or "
+                     "accession IDs. If you declare this flag, then anvi'o will look for 'exact' matches of the search "
+                     "string in its entirety in a given field. This can be very useful if you are CERTAIN about the "
+                     "function or accession id you are interested in, and you want to get nothing but that exact match."}
+                ),
     'gene-caller-ids': (
             ['--gene-caller-ids'],
             {'metavar': 'GENE_CALLER_IDS',
              'type': str,
-             'help': "Gene caller ids. Multiple of them can be declared separated by a delimiter (the default is a comma). "
+             'help': "Gene caller ids to focus on. Multiple of them can be declared separated by a delimiter (the default is a comma, "
+                     "and if there is no option to change the delimiter, you must use a comma)."
                      "In anvi-gen-variability-profile, if you declare nothing you will get all genes matching your other "
                      "filtering criteria. In other programs, you may get everything, nothing, or an error. It really depends "
                      "on the situation. Fortunately, mistakes are cheap, so it's worth a try."}
@@ -1663,12 +1928,51 @@ D = {
             {'metavar': 'FILE_PATH',
              'help': "Text file for gene clusters (each line should contain be a unique gene cluster id)."}
                 ),
+    'gene-cluster-ids': (
+            ['--gene-cluster-ids'],
+            {'metavar': 'GENE_CLUSTER_IDS',
+             'type': str,
+             'help': "Gene cluster ids to focus on. Multiple of them can be declared, separated by a comma "
+                     "(e.g., --gene-cluster-ids GC_00000001,GC_00000002). This is the gene-cluster analogue of "
+                     "--gene-caller-ids. If you declare nothing, anvi'o may assume all of them, depending on the "
+                     "program."}
+                ),
+    'gene-clusters-of-interest': (
+            ['--gene-clusters-of-interest'],
+            {'metavar': 'FILE',
+             'help': "A file with anvi'o gene cluster ids. There should be only one column in the file, and each "
+                     "line should correspond to a unique gene cluster id (without a column header). This is the "
+                     "gene-cluster analogue of --genes-of-interest."}
+                ),
+    'select-representative': (
+            ['--select-representative'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Instead of selecting every gene in each gene cluster of interest, select a single "
+                     "representative gene per gene cluster. Anvi'o picks the representative using a medoid-based "
+                     "strategy over the aligned amino acid sequences (it discards length outliers and prefers "
+                     "complete gene calls), so this requires a pangenome for which gene-cluster alignments were "
+                     "computed. The representative is a real gene from the cluster (not a consensus sequence)."}
+                ),
     'split-output-per-gene-cluster': (
             ['--split-output-per-gene-cluster'],
             {'default': False,
              'action': 'store_true',
              'help': "If/when there are more than one gene clusters to report, put each gene cluster into a "
                      "separate FASTA file."}
+                ),
+    'representative-sequences': (
+            ['--representative-sequences'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Instead of reporting every gene sequence in each gene cluster, report a single "
+                     "representative amino acid sequence per gene cluster. Anvi'o picks the representative "
+                     "using a medoid-based strategy: it discards length outliers, prefers complete "
+                     "(non-partial) gene calls, and selects the sequence that is most similar to the others "
+                     "in the cluster. The resulting FASTA uses gene cluster names as deflines and contains "
+                     "no gap characters. This flag requires a pangenome for which gene alignments were computed "
+                     "(i.e., not created with `--skip-alignments`), and cannot be combined with "
+                     "`--concatenate-gene-clusters` or `--report-DNA-sequences`."}
                 ),
     'bin-id': (
             ['-b', '--bin-id'],
@@ -1760,9 +2064,11 @@ D = {
              'default': 1,
              'type': int,
              'help': "Maximum number of threads to use for multithreading whenever possible. Very conservatively, the default "
-                     "is 1. It is a good idea to not exceed the number of CPUs / cores on your system. Plus, please "
-                     "be careful with this option if you are running your commands on a SGE --if you are clusterizing your runs, "
-                     "and asking for multiple threads to use, you may deplete your resources very fast."}
+                     "is 1, unless the environmental variable `ANVIO_THREADS` sets another positive integer. If you "
+                     "use this parameter, it will override `ANVIO_THREADS`. It is a good idea to not exceed the number "
+                     "of CPUs / cores on your system. Plus, please be careful with this option if you are running your "
+                     "commands on a SGE -- if you are clusterizing your runs, and asking for multiple threads to use, "
+                     "you may deplete your resources very fast."}
                 ),
     'num-parallel-processes': (
             ['-P', '--num-parallel-processes'],
@@ -1855,6 +2161,13 @@ D = {
                      "sample. The reference codon for all such entries is given a codon frequency of 1. All other entries (aka "
                      "those with legitimate variation to be reported) remain unchanged. This flag can only be used with `--engine AA` "
                      "or `--engine CDN` and is incompatible wth --quince-mode."}
+                ),
+    'exclude-intergenic': (
+            ['--exclude-intergenic'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Use this flag to exclude SNVs that occur in intergenic regions (i.e., nucleotide positions that do not "
+                     "fall within any gene call, whether coding or non-coding). This flag can only be used with `--engine NT`."}
                 ),
     'include-contig-names': (
             ['--include-contig-names'],
@@ -1990,7 +2303,7 @@ D = {
                      "to a lot of people and they were all like 'this is the best one available' and "
                      "it is just all out there. Honestly it is so good that we will build a wall around it "
                      "and make other linkage methods pay for it. But if you want to see a full "
-                     "list of available ones you can check the hierarcy.linkage function in "
+                     "list of available ones you can check the hierarchy.linkage function in "
                      "the scipy.cluster module. Up to you really. But then you can't use %(default)s "
                      "anymore, and you would have to leave anvi'o right now."}
                 ),
@@ -2005,6 +2318,67 @@ D = {
             {'metavar': 'DIR_PATH',
              'type': str,
              'help': "Directory path for output files"}
+                ),
+    'pan-graph-db': (
+            ['-p', '--pan-graph-db'],
+            {'metavar': "PAN_GRAPH_DB",
+             'required': True,
+             'help': "Anvi'o pangenome graph database."}
+                ),
+    'diamond-search-results': (
+            ['-d', '--diamond-search-results'],
+            {'metavar': 'TSV',
+             'type': str,
+             'help': "Path to anvi-pan-genome's diamond-search-results.txt "
+                     "(the fully-expanded, 12-column DIAMOND fmt 6 file; NOT "
+                     "the .unique version). The pan-graph engine consumes "
+                     "this to build cross-genome AAI edges."}
+                ),
+    'tables-dir': (
+            ['--tables-dir'],
+            {'metavar': 'DIR',
+             'default': None,
+             'type': str,
+             'help': "Optional directory to dump intermediate tables "
+                     "(lines.txt, edges.tsv, genome_map.tsv, "
+                     "orientation.tsv, ranking.tsv) produced by the pan-graph "
+                     "engine. These artifacts are not required by anvi'o "
+                     "downstream consumers; they are for inspection only. If "
+                     "unset, no tables are written."}
+                ),
+    'graph-nodes': (
+            ['--graph-nodes'],
+            {'metavar': "NODE_1,NODE_2",
+             'required': False,
+             'help': "Nodes in an anvi'o pangenome graph database..",
+             'type': str}
+                ),
+    'reset-gene-caller-ids': (
+            ['--reset-gene-caller-ids'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "By default, the gene caller ids in the resulting contigs databases will match those "
+                     "in the source contigs databases, so you can trace each gene back to where it came from. "
+                     "If you use this flag, anvi'o will instead reset the gene caller ids so they start from 0 "
+                     "in each output database (which was the historical default behavior)."}
+                ),
+    'region-id': (
+            ['--region-id'],
+            {'metavar': "REGION_ID",
+             'required': False,
+             'help': "The number of a region within a component of an anvi'o pangenome graph database "
+                     "(e.g. '5' for the fifth region). Must be used together with `--component-id`. The "
+                     "program will resolve the two boundary nodes (by position) of the region and export "
+                     "the loci between them.",
+             'type': int}
+                ),
+    'component-id': (
+            ['--component-id'],
+            {'metavar': "COMPONENT_ID",
+             'required': False,
+             'help': "The number of a component in an anvi'o pangenome graph database (e.g. '1' for the "
+                     "first/largest component). Used together with `--region-id` to identify a region.",
+             'type': int}
                 ),
     'output-file': (
             ['-o', '--output-file'],
@@ -2034,6 +2408,15 @@ D = {
              'help': "Minimum score to assume a hit comes from a proper tRNA gene (passed to the tRNAScan-SE). "
                      "The default is %(default)d. It can get any value between 0-100."}
                 ),
+    'trna-model': (
+            ['--trna-model'],
+            {'default': 'G',
+             'type': str,
+             'choices': ['G', 'B', 'A', 'E'],
+             'help': "tRNAScan-SE model to use in searching for tRNAs. "
+                     "The default, 'G' (general), includes cytosolic tRNAs from all 3 domains. "
+                     "'B' is bacterial, 'A' is archaeal, and 'E' is eukaryotic (cytosolic)."}
+                ),
     'also-scan-trnas': (
             ['--also-scan-trnas'],
             {'default': False,
@@ -2045,6 +2428,14 @@ D = {
             {'metavar': 'DB_FILE_PATH',
              'type': str,
              'help': "Output file path for the new database."}
+                ),
+    'intermediate-data-dir': (
+            ['--intermediate-data-dir'],
+            {'metavar': 'PATH',
+             'type': str,
+             'help': "A directory path to store intermediate data files or to read them from. If you don't provide "
+                     "anything here, this program will come up with a temporary directory path by itself to store "
+                     "intermediate files, and most likely clean it later (unless you used the `--debug` flag)."}
                 ),
     'temporary-dir-path': (
             ['--temporary-dir-path'],
@@ -2058,8 +2449,9 @@ D = {
             ['-O', '--output-file-prefix'],
             {'metavar': 'FILENAME_PREFIX',
              'type': str,
-             'help': "A prefix to be used while naming the output files (no file type "
-                     "extensions please; just a prefix)."}
+             'help': "A prefix to be used while naming the output files. No file type "
+                     "extensions please; just a prefix -- all ouptut file names and "
+                     "extensions will be appended to this prefix."}
                 ),
     'long-format': (
             ['--long-format'],
@@ -2079,6 +2471,34 @@ D = {
             {'default': False,
              'action': 'store_true',
              'help': "Just store the raw output without any processing of the primary data structure."}
+                ),
+    'tree-output': (
+            ['--tree-output'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Rather than showing you a table where each row describes the entire lineage of a single "
+                     "item, display the results as a hierarchical tree in your terminal, where each node shows "
+                     "the number of items that were assigned to that taxon or to anything under it. This is a "
+                     "much better way to get a quick sense of the taxonomic make up of a metagenome (based on "
+                     "SCGs, anticodons, or who knows what else, since the items will depend on the program "
+                     "you use and your parameters). Declaring this flag will not influence any of the output "
+                     "files you may have asked for. While they will continue describing the very same results "
+                     "in their usual TAB-delimited fashion, this flag will add more fabulous to your terminal."}
+                ),
+    # NOTE: the default here is None rather than 't_genus' even though 't_genus' is the effective default
+    # (which lives in the class `TaxonomyTree`). This is the case just to make sure anvi'o can know if
+    # the user has EXPLICITLY asked for a taxonomic level, so it CAN complain confidently if they did it
+    # without also asking for a tree :) This is how we lay the path that leads to high quality complaints,
+    # of which we obviously are very proud :p
+    'tree-output-level': (
+            ['--tree-output-level'],
+            {'default': None,
+             'type': str,
+             'choices': constants.levels_of_taxonomy,
+             'help': "The deepest taxonomic level to show when you are asking for a tree with `--tree-output`. "
+                     "The default is 't_genus', which means the tree will not show you species names. Please "
+                     "note that this parameter has nothing to do with the parameter `--taxonomic-level`, and it "
+                     "will only influence the tree that is displayed in your terminal."}
                 ),
     'dry-run': (
             ['--dry-run'],
@@ -2130,7 +2550,7 @@ D = {
             ['-I', '--ip-address'],
             {'metavar': 'IP_ADDR',
              'type': str,
-             'default': '0.0.0.0',
+             'default': 'localhost',
              'help': "IP address for the HTTP server. The default ip address (%(default)s) should "
                      "work just fine for most."}
                 ),
@@ -2432,6 +2852,27 @@ D = {
                      "and internal anvi'o heuristics control whether or not indels should be reported, but with this "
                      "flag all indels are reported."}
                 ),
+    'list-defline-variables': (
+            ['--list-defline-variables'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "When declared, anvi'o will list the variable names that can be used to construct deflines in "
+                     "FASTA outputs from the user-defined `--defline-format` strings."}
+                ),
+    'defline-format': (
+            ['--defline-format'],
+            {'default': None,
+             'metavar': "F-STRING",
+             'help': "Proivide a defline template for anvi'o to use when generating the FASTA output. The way this "
+                     "works is actually quite simple: first you learn about all the options that exist using the "
+                     "`--list-defline-variables`, and then use them to create your template. Available variables "
+                     "should be listed within curly brackets, which will be evaluated in contex. Anything outside "
+                     "of curly brackets will be kept as is. For instance, if you would like your defline to have "
+                     "the gene caller ID after the contig name in which it occurs, you can use this template: "
+                     "'{contig_name}_{gene_callers_id}', and your defline will look like '>XXX_182'. In most cases "
+                     "'{gene_callers_id}' will serve as the default defline format if this parameters is not used. "
+                     "See more examples in online help."}
+                ),
     'report-extended-deflines': (
             ['--report-extended-deflines'],
             {'default': False,
@@ -2457,9 +2898,22 @@ D = {
                      "This way you can run HMM profiles that are not included in anvi'o. See the online "
                      "to find out about the specifics of this directory structure ."}
                 ),
+    'miscellaneous-model': (
+            ['-M', '--miscellaneous-model'],
+            {'metavar': 'CATEGORY:MODEL',
+             'help': "Use a miscellaneous HMM model installed with anvi'o by its key. See '--list-miscellaneous-models' "
+                     "for available options."}
+                ),
     'installed-hmm-profile': (
             ['-I', '--installed-hmm-profile'],
             {'metavar': 'HMM PROFILE NAME(S)'}
+                ),
+    'list-miscellaneous-models': (
+            ['--list-miscellaneous-models'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "List the miscellaneous HMM profiles that are shipped with anvi'o but not run by default, "
+                     "including their categories, notes, and full paths to use with '-H'."}
                 ),
     'hmmer-output-dir': (
             ['--hmmer-output-dir'],
@@ -2506,16 +2960,6 @@ D = {
              'help': "Just like the minimum contig length parameter, but to set a maximum. Basically this will remove "
                      "any contig longer than a certain value. Why would anyone need this? Who knows. But if you ever "
                      "do, it is here."}
-                ),
-    'min-mean-coverage': (
-            ['-X', '--min-mean-coverage'],
-            {'metavar': 'INT',
-             'default': 0,
-             'type': int,
-             'help': "Minimum mean coverage for contigs to be kept in the analysis. The default value is %(default)d, "
-                     "which is for your best interest if you are going to profile multiple BAM files which are then "
-                     "going to be merged for a cross-sectional or time series analysis. Do not change it if you are not "
-                     "sure this is what you want to do."}
                 ),
     'min-coverage-for-variability': (
             ['-V', '--min-coverage-for-variability'],
@@ -2601,6 +3045,31 @@ D = {
                      "is because anvi'o computes gene coverages by going back to actual coverage values of each gene to "
                      "average them, instead of using contig average coverage values, for extreme accuracy."}
                 ),
+    'calculate-Q2Q3-carefully': (
+            ['--calculate-Q2Q3-carefully'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "By default, anvi'o summarizes collections by cutting corners. One of those corners is to take values "
+                     "for mean coverage Q2Q3 for each contig, and normalize that value by the size of the contig, and "
+                     "average those values to have a single value for the bin. While this strategy works quite well for "
+                     "regular mean coverage, the calculation of mean coverage Q2Q3 requires the ENTIRETY of the raw "
+                     "coverage values for each contig to be first concatenated so they can be sorted to calculate the "
+                     "most accurate Q2Q3 value for a given bin. This flag ensures anvi'o calculates mean coverage Q2Q3 "
+                     "values in that careful way at the expense of things taking much longer (but it really is worth it "
+                     "for your final summary of everything). Please see https://github.com/merenlab/anvio/pull/2366 for "
+                     "details."}
+                ),
+    'report-discov': (
+            ['--report-discov'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Compute the Distribution of Coverage (DisCov) metric for each bin and each contig within each bin. "
+                     "DisCov combines a spread score S (proportion of windows with at least some coverage) "
+                     "and an evenness score E (proportion of covered bases within a fold-range of the median nonzero "
+                     "coverage). Requires access to the auxiliary data file (AUXILIARY-DATA.db). Results are written to "
+                     "'bins_across_samples/discov_bins.txt' (one row per bin x sample) and "
+                     "'bins_across_samples/discov_contigs.txt' (one row per contig x sample)."}
+                ),
     'reformat-contig-names': (
             ['--reformat-contig-names'],
             {'default': False,
@@ -2620,12 +3089,22 @@ D = {
                      "is skipped. In case those buggers cause issues with your data, and you still want to see your stuff and "
                      "deal with the other issue maybe later."}
                 ),
-    'quick-summary': (
+     'quick-summary': (
             ['--quick-summary'],
             {'default': False,
              'action': 'store_true',
              'help': "When declared the summary output will be generated as quickly as possible, with minimum amount "
                      "of essential information about bins."}
+                ),
+     'light-summary': (
+            ['--light-summary'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Generate a lighter summary that skips per-bin FASTA files, gene-call tables, "
+                     "and per-gene coverage statistics, but still produces bins_summary.txt, "
+                     "bins_across_samples/ tables, and bins_per_recruitment.txt. Use this when "
+                     "you need aggregate bin statistics without the overhead of per-bin sequence "
+                     "or gene-level detail."}
                 ),
     'only-complete-links': (
             ['--only-complete-links'],
@@ -2641,24 +3120,34 @@ D = {
              'help': "Use this flag to request that coverage and detection values be added as columns in long-format "
                      "output files. You must provide the profile database corresonding to your contigs db for this to work."}
                 ),
-    'add-copy-number': (
-            ['--add-copy-number'],
-            {'default': False,
-             'action': 'store_true',
-             'help': "Use this flag to request that module copy number (the number of complete copies of a module, or path "
-                     "through a module) be added to your output files. In long-format mode, it will be an additional column. "
-                     "In matrix mode, it will be an additional matrix file."}
-                ),
     'include-kos-not-in-kofam': (
             ['--include-kos-not-in-kofam'],
             {'default': False,
              'action': 'store_true',
              'help': "By default, we don't include KEGG Ortholog annotations if they are not in KOfam, or if "
                      "the KOfam profile does not have a bitscore threshold with which we can distinguish good hits "
-                     "from bad hits (anvi-run-kegg-kofams does not even annotate these KOs). But if you got your "
-                     "annotations outside of anvi'o and you want to include ALL KOs in your analysis, use this flag "
-                     "to do so. This flag may be especially appropriate in the case of enzymes-txt input, though you "
-                     "can use it with all input types."}
+                     "from bad hits (anvi-run-kegg-kofams does not annotate these KOs unless you use the "
+                     "--include-nt-KOs flag). But if you got your annotations outside of anvi'o and you want to "
+                     "include ALL KOs in your analysis, use this flag to do so. This flag may be especially appropriate "
+                     "in the case of enzymes-txt input, though you can use it with all input types."}
+                ),
+    'ignore-unknown-KOs': (
+            ['--ignore-unknown-KOs'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "If we find an annotation that we don't recognize, usually this program throws an error. If you'd "
+                     "rather that we gracefully ignored such annotations, use this flag. But since errors about unrecognized "
+                     "thingies can sometimes be helpful for spotting problems with your data, we recommend not turning this "
+                     "behavior on until you have seen these errors and are absolutely sure that you do not care."}
+                ),
+    'exclude-dashed-reactions': (
+            ['--exclude-dashed-reactions'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Sometimes KEGG modules include steps like '--' that don't have an associated enzyme with a KOfam model. "
+                     "By default, we mark these steps as absent in our completeness and copy number calculations. If you'd prefer "
+                     "to ignore these '--' steps entirely (resulting in higher estimates), then use this flag. See "
+                     "https://github.com/merenlab/anvio/issues/2393 for a relevant discussion on this :)"}
                 ),
     'users-data-dir': (
             ['-U', '--users-data-dir'],
@@ -2706,7 +3195,7 @@ D = {
                 ),
     'write-buffer-size': (
             ['--write-buffer-size'],
-            {'default': 500,
+            {'default': 5000,
              'metavar': 'INT',
              'required': False,
              'help': "How many items should be kept in memory before they are written to the disk. The default is "
@@ -2722,13 +3211,9 @@ D = {
             {'default': 500,
              'metavar': 'INT',
              'required': False,
-             'help': "How many items should be kept in memory before they are written do the disk. The default is "
-                     "%(default)d per thread. So a single-threaded job would have a write buffer size of "
-                     "%(default)d, whereas a job with 4 threads would have a write buffer size of 4*%(default)d. "
-                     "The larger the buffer size, the less frequent the program will access to the disk, yet the more memory "
-                     "will be consumed since the processed items will be cleared off the memory only after they are written "
-                     "to the disk. The default buffer size will likely work for most cases. Please keep an eye on the memory "
-                     "usage output to make sure the memory use never exceeds the size of the physical memory."}
+             'help': "DEPRECATED: Use --write-buffer-size instead. This flag is kept for backward compatibility. "
+                     "If --write-buffer-size is not provided, this value will be used as the write buffer size "
+                     "(without thread multiplication)."}
                 ),
     'export-gff3': (
             ['--export-gff3'],
@@ -2958,10 +3443,10 @@ D = {
     'get-raw-data-as-json': (
             ['--get-raw-data-as-json'],
             {'default': None,
-            'metavar': 'FILENAME_PREFIX',
+            'metavar': 'FILENAME',
             'type': str,
-            'help': "If you want the raw metabolism estimation data dictionary in JSON-format, provide a filename prefix to this argument."
-                    "The program will then output a file with the .json extension containing this data."}
+            'help': "If you want the raw metabolism estimation data dictionary in JSON-format, provide a filename to this argument "
+                    "(ideally with the .json file extension, but you do you)."}
                 ),
     'store-json-without-estimation': (
             ['--store-json-without-estimation'],
@@ -3039,6 +3524,35 @@ D = {
             {'default': False,
              'action': 'store_true',
              'help': "Use this flag to skip using BRITE hierarchies, which we don't recommend but let you do anyways."}
+                ),
+    'no-hmmer-prefiltering': (
+            ['--no-hmmer-prefiltering'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "By default, the initial set of hits we get back from HMMER are subject to its default e-value "
+                     "threshold of 10. However, if you are working with a very large dataset, this pre-filtering based "
+                     "on e-value might be too stringent and lead to missing some legitimate hits. If this is your case, "
+                     "you can use this flag to turn off the HMMER pre-filtering based on e-value (instead we will use `-T "
+                     "-20` and `-domT -20`). All hits we get from HMMER will still be subject to later bitscore-based "
+                     "filtering and the annotation heuristic to ensure we don't let in any garbage annotations (unless you "
+                     "use the `--keep-all-hits` or the `--skip-bitscore-heuristic` flags, respectively). See "
+                     "https://github.com/merenlab/anvio/issues/2446 for more details."}
+                ),
+    'skip-binary-relations': (
+            ['--skip-binary-relations'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Use this flag to skip setting up KEGG binary relation files, which we don't "
+                     "recommend, since they are necessary for running `anvi-reaction-network`, but "
+                     "let you do anyways."}
+                ),
+    'skip-map-images': (
+            ['--skip-map-images'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Use this flag to skip setting up KEGG pathway map image files, which we don't "
+                     "recommend, since they are used in visualizing pathway membership, but let you "
+                     "do anyways."}
                 ),
     'heuristic-e-value': (
             ['-E', '--heuristic-e-value'],
@@ -3142,6 +3656,121 @@ D = {
                     "is present in a sample or not. To make it use stepwise completeness instead, provide this "
                     "flag. Confused? Don't worry. Check out the online documentation for a discussion on "
                     "pathwise vs stepwise completeness."}
+                ),
+    'use-equivalent-amino-acids': (
+            ['--use-equivalent-amino-acids'],
+            {'default': False,
+             'action': 'store_true',
+             'required': False,
+             'help': "Some amino acid metabolic interactions can be missed because there are different "
+                     "compound IDs in the ModelSEED database for L- and non-stereo-specific versions of amino acids (like "
+                     "'Valine' vs 'L-Valine'. If you choose this option, anvi'o will find these pairs of equivalent amino acid "
+                     "compounds and use them interchangeably for identifying potential interactions. You will get an output file "
+                     "showing you which compounds were considered equivalent, so that you can complain if you don't agree with them."}
+                ),
+     'custom-equivalent-compounds-file': (
+            ['--custom-equivalent-compounds-file'],
+            {'default': False,
+             'metavar': 'FILE',
+             'required': False,
+             'help': "If you have your own set of equivalent ModelSEED compound IDs, you can make sure "
+                     "we use them by providing them in a tab-delimited file to this parameter. The file should have at least the following "
+                     "columns: 'compound_id' and 'equivalent_id'. Note that this option is not compatible with --use-equivalent-amino-acids, "
+                     "so if you want amino acid equivalents to be used, include them in this file."}
+                ),
+    'maximum-gaps': (
+            ['--maximum-gaps'],
+            {'default': 0,
+             'type': int,
+             'metavar': 'INT',
+             'required': False,
+             'help': "We'll look for the longest chain of reactions surrounding each potentially-exchanged "
+                     "metabolite to help rank the output by likelihood of the interaction. This parameter allows "
+                     "you to choose how many gaps there can be in the chain on either side of the metabolite in "
+                     "the network. Very conservatively set to 0, as in no gaps allowed."}
+                ),
+    'max-reactions-for-pathway-map-walk': (
+            ['--max-reactions-for-pathway-map-walk'],
+            {'default': None,
+             'type': int,
+             'metavar': 'INT',
+             'required': False,
+             'help': "Truncate pathway map walks at this number of reactions. By default there is no limit, "
+                     "but with certain inputs some pathway maps yield very long walks (sometimes even to "
+                     "the point of causing memory issues). Note that setting this parameter bounds the walk length "
+                     "for all pathway maps, so it may be a good idea to first identify problematic maps using the "
+                     "`--debug` flag, run the program once while excluding those problematic maps with `--exclude-pathway-maps`, "
+                     "and THEN run the program again using this flag to bound the pathway map walk only for those maps "
+                     "with `--include-pathway-maps`. It's likely that if you need this flag, something is wrong (like an infinite "
+                     "cycle in the walk), so check the Pathway Map walk evidence carefully to make sure results are biologically "
+                     "meaningful."}
+                ),
+    'add-reactions-to-output': (
+            ['--add-reactions-to-output'],
+            {'default': False,
+             'action': 'store_true',
+             'required': False,
+             'help': "Do you want relevant reaction IDs and chemical equations to be added to the output? Use this flag."}
+                ),
+    'report-compounds-with-no-prediction': (
+            ['--report-compounds-with-no-prediction'],
+            {'default': False,
+             'action': 'store_true',
+             'required': False,
+             'help': "By default, metabolic compounds that are not predicted to be either potentially-exchanged or "
+                     "unique will not be present in the output files of this program. If you want to see what those are, "
+                     "then you can use this flag to get an additional output file listing the compounds for which there "
+                     "is no prediction. This option may significantly increase the memory usage of the program, but on the "
+                     "plus side, you can haz moar data. Brought to you by the anvi'o Hall of Fame for Long Parameter Names."}
+                ),
+    'no-pathway-walk': (
+            ['--no-pathway-walk'],
+            {'default': False,
+             'action': 'store_true',
+             'required': False,
+             'help': "Skip walking KEGG Pathway Maps and instead predict exchanges entirely from the reaction network. "
+                     "This is not recommended, since Pathway Maps are much more curated and lead to more accurate predictions. "
+                     "But they also could be time-consuming, so, you do you, I guess."}
+                ),
+    'pathway-walk-only': (
+            ['--pathway-walk-only'],
+            {'default': False,
+             'action': 'store_true',
+             'required': False,
+             'help': "ONLY use KEGG Pathway Map walks to predict exchanges. That is, don't predict anything from the "
+                     "reaction network alone -- these predictions are less confident anyway. The downside is that "
+                     "you'll miss any predictions for compounds not in Pathway Maps."}
+                ),
+    'exclude-pathway-maps': (
+            ['--exclude-pathway-maps'],
+            {'metavar': 'PATHWAY MAP ID[S]',
+             'default': None,
+             'help': "Exclude certain KEGG Pathway Maps from the Pathway Map Walk prediction strategy. You can specify "
+                     "one or more maps by providing their map IDs (just the number, no prefix, as in '00470') in a "
+                     "comma-separated list (e.g., '--exclude-pathway-maps 00470,00195,00542'). The default behavior is to "
+                     "process all regular (prefix '00') Pathway Maps that have a Reaction (RN) type KGML file available. "
+                     "Note that we don't do any sanity checks to ensure that the map IDs you provide are real map IDs, so you "
+                     "will need to double check them yourself (if you provide a fake ID, it will not lead to exclusion of anything). "
+                     "Incompatible with --include-pathway-maps."}
+                ),
+    'include-pathway-maps': (
+            ['--include-pathway-maps'],
+            {'metavar': 'PATHWAY MAP ID[S]',
+             'default': None,
+             'help': "Include specific KEGG Pathway Maps from the Pathway Map Walk prediction strategy. You can specify "
+                     "one or more maps by providing their map IDs (just the number, no prefix, as in '00470') in a "
+                     "comma-separated list (e.g., '--include-pathway-maps 00470,00195,00542'). The default behavior is to "
+                     "process all regular (prefix '00') Pathway Maps that have a Reaction (RN) type KGML file available. "
+                     "Incompatible with --exclude-pathway-maps."}
+                ),
+    'genome-pairs-txt': (
+            ['--genome-pairs-txt'],
+            {'metavar': 'FILE_PATH',
+             'help': "A two-column TAB-delimited flat text file that lists specific pairs of genomes to be compared. "
+                     "The header of the first column should be 'genome_1', and the header of the second column should "
+                     "be 'genome_2'. Each non-header line of the file should describe two genome names, where the names "
+                     "match one of the external or internal genomes provided to this program via the `--external-genomes` "
+                     "or `--internal-genomes` parameters."}
                 ),
     'trnaseq-fasta': (
             ['-f', '--trnaseq-fasta'],
@@ -3516,6 +4145,13 @@ D = {
              'help': "A tab-delimited text file containing modification data on tRNA seeds. "
                      "`anvi-tabulate-trnaseq` generates this file from anvi'o tRNA-seq databases."}
     ),
+    'codon-frequencies-txt': (
+            ['--codon-frequencies-txt', '-f'],
+            {'metavar': 'TEXT_FILE',
+             'required': True,
+             'help': "A tab-delimited text file containing raw codon frequencies (counts not normalized in any way) from genes. "
+                     "`anvi-get-codon-frequencies` generates this file from an anvi'o contigs database containing gene calls."}
+    ),
     'stats-to-summarize': (
             ['--stats-to-summarize', '-S'],
             {'default': None,
@@ -3525,7 +4161,265 @@ D = {
                      "a comma-separated list. The default stats are 'detection' and "
                      "'mean_coverage_Q2Q3'. To see a list of available stats, use this flag "
                      "and provide an absolutely ridiculous string after it (we suggest 'cattywampus', but you do you)."}
-    )
+    ),
+    'min-codon-filter': (
+            ['--min-codon-filter'],
+            {'choices': ['length', 'remaining', 'both'],
+             'default': 'both',
+             'help': "This argument arises from the ambiguity of filters that remove genes and functions "
+                     "by number of codons (`--gene-min-codons` and `--function-min-codons`) in relation to "
+                     "filters that drop codons (`--exclude/include-amino-acids` and "
+                     "`--pansequence-min-amino-acids`). Genes (and functions) can be filtered by "
+                     "their full length, e.g., genes shorter than 300 codons are ignored. They can also be "
+                     "filtered by the number of codons remaining after dropping codons. The codon length "
+                     "filter followed by dropping codons can result in genes and functions with fewer "
+                     "codons than the original codon threshold -- thus the option of both 'length' and "
+                     "'remaining' filters to ensure that total codon frequencies in the output always "
+                     "meet the minimum codon threshold. 'both' is needed as an option in addition to "
+                     "'remaining' so dynamic codon filtering by `--pansequence-min-amino-acids` operates "
+                     "on genes that passed the first length filter."}
+    ),
+    'pansequence-min-amino-acids': (
+            ['--pansequence-min-amino-acids'],
+            {'nargs': 2,
+             'default': [0, 1.0],
+             'help': "The first value of the argument is a positive integer representing a minimum number "
+                     "of codons encoding an amino acid -- 'min_amino_acids' -- and the second is a number "
+                     "between 0 and 1 representing a fraction of genes -- 'min_gene_fraction'. Remove "
+                     "codons for amino acids (and STP) that are less numerous than 'min_amino_acids' in a "
+                     "'min_gene_fraction' of genes. For example, if 'min_amino_acids' is 5 and "
+                     "'min_gene_fraction' is 0.9, then if there are fewer than 5 codons for an amino "
+                     "acid/STP in ≥90%% of genes, then the columns for these codons are dropped."}
+    ),
+    'sequence-min-amino-acids': (
+            ['--sequence-min-amino-acids'],
+            {'type': int,
+             'metavar': 'INTEGER',
+             'default': 0,
+             'help': "Do not report codons for amino acids (and STP) that are less numerous than the given "
+                     "argument. For example, if the argument is 5, and a gene or function query has 4 "
+                     "codons encoding Asn, 2 AAT and 2 AAC, then a row for this gene in the output table "
+                     "will have missing values in Asn columns. This filter occurs at the end of the "
+                     "analysis before writing results and so does not affect prior calculations."}
+    ),
+    'include-amino-acids': (
+            ['--include-amino-acids'],
+            {'nargs': '+',
+             'metavar': 'AMINO ACID',
+             'help': "This is the complement of `--exclude-amino-acids`. Only codons for the given amino "
+                     "acids are analyzed and reported."}
+    ),
+    'exclude-amino-acids': (
+            ['--exclude-amino-acids'],
+            {'nargs': '+',
+             'metavar': 'AMINO ACID',
+             'help': "Remove codons that decode the given amino acids (use three-letter codes, e.g., Ala, "
+                     "and STP for stop codons). If `--synonymous`, this argument defaults to 'STP Met "
+                     "Trp', and if other amino acids are excluded, for STP, Met, and Trp codons to still "
+                     "be excluded from the output table, they must also be explicitly provided in the "
+                     "argument."}
+        ),
+    'function-min-codons': (
+            ['--function-min-codons'],
+            {'type': int,
+             'metavar': 'INTEGER',
+             'default': 0,
+             'help': "Set the minimum number of codons required in a function. Genes with fewer than "
+                     "`--gene-min-codons` are first removed, and then functional groups of the remaining "
+                     "genes with fewer than `--function-min-codons` are removed. This filter only applies "
+                     "when returning functions."}
+        ),
+    'gene-min-codons': (
+            ['--gene-min-codons'],
+            {'type': int,
+             'metavar': 'INTEGER',
+             'default': 0,
+             'help': "Set the minimum number of codons required in a gene. When functions are returned "
+                     "rather than genes, this filter is applied to genes before grouping them as "
+                     "functions."}
+        ),
+    'ignore-start-codons': (
+            ['--ignore-start-codons'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Ignore start codons in the analysis. Besides ATG, GTG and TTG are notable minority "
+                     "start codons in bacteria and archaea. With start codons removed, frequencies only "
+                     "represent elongation codons. This makes codon usage bias calculations more accurate, "
+                     "because initiation GTG and TTG, like ATG, encode fMet in bacteria and Met in archaea "
+                     "and eukaryotes, but anvi'o treats them like elongation codons encoding Val and Leu, "
+                     "respectively, in the standard genetic code. ATG does not contribute to codon usage "
+                     "bias given the standard genetic code, because it lacks synonymous codons, being the "
+                     "only Met codon. Note that `--ignore-start-codons` removes start codons from genes in "
+                     "the earliest steps of the analysis, which influences `--gene-min-codons`: the number "
+                     "of codons in a gene never counts the start codon."}
+        ),
+    'relative': (
+            ['--relative'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Return relative frequencies across codons or amino acids in each gene or function."}
+        ),
+    'synonymous': (
+           ['--synonymous'],
+           {'default': False,
+            'action': 'store_true',
+            'help': "Return synonymous (per-amino acid) frequencies among the codons encoding each amino "
+                    "acid in each gene or function."}
+            ),
+    'return-amino-acids': (
+            ['--return-amino-acids'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Return frequencies of the sets of codons encoding the same amino acid."}
+        ),
+    'encodings-txt': (
+            ['--encodings-txt'],
+            {'help': "Changes to the standard genetic code can be provided in this tab-delimited file of "
+                     "two columns. Each entry in the first column is a codon and each entry in the second "
+                     "column is the three-letter code for the decoded amino acid. For example, to recode "
+                     "the stop codon, TGA, as Trp, 'TGA' would be placed in the first column and 'Trp' in "
+                     "the same row of the second. Stop/termination codons are abbreviated 'STP'. This "
+                     "option affects per-amino acid and synonymous codon output (when using "
+                     "`--return-amino-acids` or `--synonymous`)."}
+        ),
+    'sum': (
+            ['--sum'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Sum frequencies across genes, returning a single row for each genome. When functions "
+                     "or function sources are selected, genes are subsetted to those annotated with the "
+                     "requested functions or annotated by the requested sources."}
+        ),
+    'average': (
+            ['--average'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Average frequencies across genes in the genome, returning a single row for each "
+                     "genome. When functions or function sources are selected, genes are subsetted to "
+                     "those annotated with the requested functions or annotated by the requested sources."}
+        ),
+    'function-sources': (
+            ['--function-sources'],
+            {'nargs': '*',
+             'help': "Return frequencies for functions annotated by these sources, e.g., 'KOfam', "
+                     "'KEGG_BRITE', 'COG20_FUNCTION'. When used with certain other options, such as "
+                     "`--sum`, rather than returning statistics for each function, analyzed genes are "
+                     "subsetted to those annotated by the provided sources. If `--function-sources` is "
+                     "used as a flag without any arguments, then every source will be considered."}
+        ),
+    'function-accessions': (
+            ['--function-accessions'],
+            {'nargs': '+',
+             'help': "Return frequencies for functions with these accessions from the source provided in "
+                     "`--function-sources`. To get accessions from multiple sources, instead use "
+                     "`--select-functions-txt`."}
+        ),
+    'function-names': (
+            ['--function-names'],
+            {'nargs': '+',
+             'help': "Return frequencies for functions with these names from the source provided in "
+                     "`--function-sources`. To get function names from multiple sources, instead "
+                     "use `--select-functions-txt`."}
+        ),
+    'select-functions-txt': (
+            ['--select-functions-txt'],
+            {'help': "Selected functions can be listed in this tab-delimited file of three columns. The "
+                     "first column should contain function annotation sources, the second column "
+                     "accessions, and the third function names. An entry in the source column is required "
+                     "in every row, and either an accession or name, or both, should also be in a row. "
+                     "The file should not have a header of column names."}
+        ),
+    'expect-functions': (
+            ['--expect-functions'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "By default, functions provided by `--function-accessions`, `--function-names`, and "
+                     "`--select-functions-txt` need not be annotated in the input genomes. With this flag, "
+                     "an error will be raised if any of the functions are not present in an input genome."}
+        ),
+    'shared-function-sources': (
+            ['--shared-function-sources'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Use this flag to exclude function annotation sources that were not run on every "
+                     "input genome."}
+        ),
+    'report-all-estimates': (
+            ['--report-all-estimates'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Use this flag to report all C/R estimates, from all domains."}
+    ),
+    'window-length': (
+            ['--window-length'],
+            {'default': None,
+             'type': int,
+             'metavar': 'INTEGER',
+             'help': "How long to make the windows for computing the spread metric: S = # windows with coverage / # windows."}
+    ),
+    'window-length-as-percentage': (
+            ['--window-length-as-percentage'],
+            {'default': None,
+             'type': int,
+             'metavar': 'INTEGER',
+             'help': "With this option you can set the window length for the spread metric (S) dynamically as a percentage "
+                     "of a given input sequence length. This works well when your input sequences (contigs or genomes) have "
+                     "a wide size distribution and you don't have a one-size-fits-all window length to use. For instance, if "
+                     "you want the window size to be 5%% of the contig length, you would use `--window-length-as-percentage 5`. "
+                     "You may want to consider also specifying a reasonable minimum window length with the --min-window-length "
+                     "parameter."}
+    ),
+    'min-window-length': (
+            ['--min-window-length'],
+            {'default': None,
+             'type': int,
+             'metavar': 'INTEGER',
+             'help': "Use with --window-length-as-percentage to ensure that percentage-based window lengths never fall below this value."}
+    ),
+    'foldrange-lower': (
+            ['--foldrange-lower'],
+            {'default': 0.5,
+             'type': float,
+             'metavar': 'FLOAT',
+             'help': "When computing evenness of coverage depth (E), count any bases with coverage OVER this value * the "
+                     "median nonzero coverage. In typical use-cases, this value will be the inverse of --foldrange-upper. "
+                     "The default is '%(default)s'."}
+    ),
+    'foldrange-upper': (
+            ['--foldrange-upper'],
+            {'default': 2.0,
+             'type': float,
+             'metavar': 'FLOAT',
+             'help': "When computing evenness of coverage depth (E), count any bases with coverage UNDER this value * the "
+                     "median nonzero coverage. In typical use-cases, this value will be the inverse of --foldrange-lower. "
+                     "The default is '%(default)s'."}
+    ),
+    'alpha': (
+            ['--alpha'],
+            {'default': 0.5,
+             'type': float,
+             'metavar': 'FLOAT',
+             'help': "How much to weight S over E in the DisCov score. Should be a value in the range [0,1]. The default "
+                     "is '%(default)s'."}
+    ),
+    'discov-formula': (
+            ['--discov-formula'],
+            {'default': 'linear',
+             'type': str,
+             'metavar': 'STRING',
+             'help': "Which formula to use when combining S and E into the DisCov score. Options are 'linear' "
+                     "(DisCov = αS + (1-α)E) and 'geometric' (DisCov = S^α * E^(1-α)). The default is '%(default)s'."}
+    ),
+    'gen-window-level-output': (
+            ['--gen-window-level-output'],
+            {'default': False,
+             'action': 'store_true',
+             'help': "Generate an additional output file with per-window coverage statistics. For each window used to "
+                     "compute the DisCov metric, the output includes the window's start/stop positions in the "
+                     "sequence, its length, whether it has any coverage, and the number of bases within the fold-range "
+                     "of the median nonzero coverage. The file is named after the main output file with '-WINDOWS' "
+                     "inserted before the extension. Not compatible with --gene-mode or --report-minimal."}
+    ),
 }
 
 # two functions that works with the dictionary above.
@@ -3544,27 +4438,19 @@ def K(param_id, params_dict={}):
 
 # The rest of this file is composed of code that responds to '-v' or '--version' calls from clients,
 # and provides access to the database version numbers for all anvi'o modules.
-
-import anvio.tables as t
-from anvio.terminal import Run
-
-
-run = Run()
-
-
-def set_version():
-    return anvio_version, \
-           anvio_codename, \
-           t.contigs_db_version, \
-           t.pan_db_version, \
-           t.profile_db_version, \
-           t.genes_db_version, \
-           t.auxiliary_data_version, \
-           t.genomes_storage_vesion, \
-           t.structure_db_version, \
-           t.metabolic_modules_db_version, \
-           t.trnaseq_db_version
-
+(__version__,
+ __codename__,
+ __contigs__version__,
+ __profile__version__,
+ __genes__version__,
+ __pan__version__,
+ __pangraph__version__,
+ __auxiliary_data_version__,
+ __structure__version__,
+ __genomes_storage_version__ ,
+ __trnaseq__version__,
+ __workflow_config_version__,
+ __kegg_modules_version__) = get_versions()
 
 def get_version_tuples():
     return [("Anvi'o version", "%s (v%s)" % (__codename__, __version__)),
@@ -3573,6 +4459,7 @@ def get_version_tuples():
             ("Genes DB version", __genes__version__),
             ("Auxiliary data storage version", __auxiliary_data_version__),
             ("Pan DB version", __pan__version__),
+            ("Pangraph DB version", __pangraph__version__),
             ("Genome data storage version", __genomes_storage_version__),
             ("Structure DB version", __structure__version__),
             ("KEGG Modules DB version", __kegg_modules_version__),
@@ -3580,29 +4467,21 @@ def get_version_tuples():
 
 
 def print_version():
-    run.info("Anvi'o", "%s (v%s)" % (__codename__, __version__), mc='green', nl_after=1)
+    from anvio.terminal import Run
+    run = Run()
+    run.info("Anvi'o", "%s (v%s)" % (__codename__, __version__), mc='green')
+    run.info("Python", platform.python_version(), mc='cyan', nl_after=1)
     run.info("Profile database", __profile__version__)
     run.info("Contigs database", __contigs__version__)
     run.info("Pan database", __pan__version__)
+    run.info("Pangraph database", __pangraph__version__)
     run.info("Genome data storage", __genomes_storage_version__)
-    run.info("Auxiliary data storage", __auxiliary_data_version__)
     run.info("Structure database", __structure__version__)
     run.info("Metabolic modules database", __kegg_modules_version__)
-    run.info("tRNA-seq database", __trnaseq__version__, nl_after=1)
-
-
-__version__, \
-__codename__, \
-__contigs__version__, \
-__pan__version__, \
-__profile__version__, \
-__genes__version__, \
-__auxiliary_data_version__, \
-__genomes_storage_version__ , \
-__structure__version__, \
-__kegg_modules_version__, \
-__trnaseq__version__ = set_version()
-
+    run.info("tRNA-seq database", __trnaseq__version__)
+    run.info("Genes database", __genes__version__)
+    run.info("Auxiliary data storage", __auxiliary_data_version__)
+    run.info("Workflow configurations", __workflow_config_version__, nl_after=1)
 
 if '-v' in sys.argv or '--version' in sys.argv:
     print_version()

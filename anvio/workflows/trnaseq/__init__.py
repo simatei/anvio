@@ -1,25 +1,21 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 """Sets up an anvi'o tRNA-seq snakemake workflow."""
 
 import os
-import pandas as pd
 
 from snakemake.io import ancient
 
 import anvio
 import anvio.utils as u
-import anvio.workflows as w
 import anvio.terminal as terminal
 import anvio.constants as constants
 import anvio.filesnpaths as filesnpaths
 
 from anvio.errors import ConfigError
 from anvio.workflows import WorkflowSuperClass
+from anvio.artifacts.samples_txt import SamplesTxt
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2021, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -49,153 +45,6 @@ class TRNASeqWorkflow(WorkflowSuperClass):
             'anvi_tabulate_trnaseq'
         ])
 
-        # "General" section of the workflow config file.
-        self.general_params.extend(['samples_txt'])
-
-        # Parameters for each rule that are accessible in the config file.
-        rule_acceptable_params_dict = {}
-        rule_acceptable_params_dict['iu_merge_pairs'] = [
-            'run',
-            '--gzip-output',
-            '--marker-gene-stringent',
-            '--max-num-mismatches',
-            '--report-r1-prefix',
-            '--report-r2-prefix'
-        ]
-        rule_acceptable_params_dict['anvi_reformat_fasta'] = [
-            'run',
-            '--gzip-output',
-            '--simplify-names'
-        ]
-        rule_acceptable_params_dict['anvi_trnaseq'] = [
-            'run',
-            '--treatment',
-            '--overwrite-output-destinations',
-            '--description',
-            '--write-checkpoints',
-            '--load-checkpoint',
-            '--feature-param-file',
-            '--threeprime-termini',
-            '--min-length-long-fiveprime',
-            '--min-trna-fragment-size',
-            '--agglomeration-max-mismatch-freq',
-            '--skip-INDEL-profiling',
-            '--max-indel-freq',
-            '--left-indel-buffer',
-            '--right-indel-buffer',
-            '--skip-fasta-check',
-            '--alignment-target-chunk-size',
-            '--profiling-chunk-size'
-        ]
-        rule_acceptable_params_dict['anvi_merge_trnaseq'] = [
-            'run',
-            '--project-name',
-            '--max-reported-trna-seeds',
-            '--overwrite-output-destinations',
-            '--description',
-            '--feature-threshold',
-            '--preferred-treatment',
-            '--nonspecific-output',
-            '--min-variation',
-            '--min-third-fourth-nt',
-            '--min-indel-fraction',
-            '--distance',
-            '--linkage'
-        ]
-        rule_acceptable_params_dict['anvi_run_trna_taxonomy'] = [
-            'run',
-            '--trna-taxonomy-data-dir',
-            '--min-percent-identity',
-            '--max-num-target-sequences',
-            '--num-parallel-processes',
-            '--write-buffer-size'
-        ]
-        rule_acceptable_params_dict['anvi_tabulate_trnaseq'] = [
-            'run',
-            '--overwrite-output-destinations'
-        ]
-        self.rule_acceptable_params_dict.update(rule_acceptable_params_dict)
-
-        # Default values for accessible parameters: all defaults are written to the config file so
-        # the user can see them succinctly.
-
-        # Though the workflow superclass automatically adds a threads argument of "" to each
-        # workflow, here we make explicit that the default is 1 and the user does not need to
-        # enclose the value in quotes. Likewise, the superclass adds mandatory arguments at the end
-        # of the list for each rule in the config file, but we explicitly add them here to ensure
-        # they appear in the order of each script's help display.
-        self.default_config.update({
-            'samples_txt': 'samples.txt',
-            'iu_merge_pairs': {
-                'run': True,
-                '--gzip-output': False,
-                '--marker-gene-stringent': True,
-                '--max-num-mismatches': 0,
-                '--report-r1-prefix': False,
-                '--report-r2-prefix': False,
-                'threads': 1
-            },
-            'anvi_reformat_fasta': {
-                'run': True,
-                '--gzip-output': False, # not an argument of anvi-script-reformat-fasta
-                '--simplify-names': True, # not the default in anvi-script-reformat-fasta
-                'threads': 1
-            },
-            'anvi_trnaseq': {
-                'run': True,
-                '--treatment': "", # if provided in the config file, the treatment is assumed to be for all samples
-                '--overwrite-output-destinations': anvio.D['overwrite-output-destinations'][1]['default'],
-                '--description': "",
-                '--write-checkpoints': anvio.D['write-checkpoints'][1]['default'],
-                '--load-checkpoint': "",
-                '--feature-param-file': "",
-                '--threeprime-termini': anvio.D['threeprime-termini'][1]['default'],
-                '--min-length-long-fiveprime': anvio.D['min-length-long-fiveprime'][1]['default'],
-                '--min-trna-fragment-size': anvio.D['min-trna-fragment-size'][1]['default'],
-                '--agglomeration-max-mismatch-freq': anvio.D['agglomeration-max-mismatch-freq'][1]['default'],
-                '--skip-INDEL-profiling': anvio.D['skip-INDEL-profiling'][1]['default'],
-                '--max-indel-freq': anvio.D['max-indel-freq'][1]['default'],
-                '--left-indel-buffer': anvio.D['left-indel-buffer'][1]['default'],
-                '--right-indel-buffer': anvio.D['right-indel-buffer'][1]['default'],
-                '--skip-fasta-check': True, # not the default in anvi-trnaseq
-                '--profiling-chunk-size': anvio.D['profiling-chunk-size'][1]['default'],
-                '--alignment-target-chunk-size': anvio.D['alignment-target-chunk-size'][1]['default'],
-                'threads': 1
-            },
-            'anvi_merge_trnaseq': {
-                'run': True,
-                '--project-name': "",
-                '--max-reported-trna-seeds': anvio.D['max-reported-trna-seeds'][1]['default'],
-                '--overwrite-output-destinations': anvio.D['overwrite-output-destinations'][1]['default'],
-                '--description': "",
-                '--feature-threshold': anvio.D['feature-threshold'][1]['default'],
-                '--preferred-treatment': "",
-                '--nonspecific-output': anvio.D['nonspecific-output'][1]['default'],
-                '--min-variation': anvio.D['min-variation'][1]['default'],
-                '--min-third-fourth-nt': anvio.D['min-third-fourth-nt'][1]['default'],
-                '--min-indel-fraction': anvio.D['min-indel-fraction'][1]['default'],
-                '--distance': anvio.D['distance'][1]['default'],
-                '--linkage': anvio.D['linkage'][1]['default'],
-                'threads': 1
-            },
-            'anvi_run_trna_taxonomy': {
-                'run': True,
-                '--trna-taxonomy-data-dir': "",
-                '--min-percent-identity': 90, # default in anvi-run-trna-taxonomy
-                '--max-num-target-sequences': 100, # default in anvi-run-trna-taxonomy
-                '--num-parallel-processes': anvio.D['num-parallel-processes'][1]['default'],
-                '--write-buffer-size': anvio.D['write-buffer-size'][1]['default'],
-                'threads': 1
-            },
-            'anvi_tabulate_trnaseq': {
-                'run': True,
-                '--overwrite-output-destinations': anvio.D['overwrite-output-destinations'][1]['default'],
-                'threads': 1
-            },
-            'output_dirs': {}, # This ensures that output_dirs comes before max_threads in the file
-            'max_threads': 1
-        })
-
         self.dirs_dict.update({
             'QC_DIR': '01_QC',
             'IDENT_DIR': '02_IDENT',
@@ -217,33 +66,30 @@ class TRNASeqWorkflow(WorkflowSuperClass):
 
         # Load table of sample info from samples_txt.
         self.samples_txt_file = self.get_param_value_from_config(['samples_txt'])
-        filesnpaths.is_file_exists(self.samples_txt_file)
-        try:
-            # An error will subsequently be raised in `check_samples_txt` if there is no header.
-            self.sample_info = pd.read_csv(self.samples_txt_file, sep='\t', index_col=False)
-        except IndexError as e:
-            raise ConfigError("The samples_txt file, '%s', does not appear to be properly formatted. "
-                              "This is the error from trying to load it: '%s'" % (self.samples_txt_file, e))
+        self.samples_txt = SamplesTxt(self.samples_txt_file)
+        self.samples_info = self.samples_txt.as_df()
+        # SamplesTxt already perfoms some checks, but we perform additional checks here, like the optional
+        # treatment column and the project name if running anvi-merge-trnaseq.
         self.check_samples_txt()
 
-        self.sample_names = self.sample_info['sample'].tolist()
-        if 'treatment' not in self.sample_info:
+        self.sample_names = self.samples_txt.samples()
+        if 'treatment' not in self.samples_info:
             # The treatment is the same for each sample and is set in the config file.
-            self.sample_info['treatment'] = [self.get_param_value_from_config(['anvi_trnaseq', '--treatment'])] * len(self.sample_names)
+            self.samples_info['treatment'] = [self.get_param_value_from_config(['anvi_trnaseq', '--treatment'])] * len(self.sample_names)
         if self.run_iu_merge_pairs:
-            self.treatments = self.sample_info['treatment']
-            self.r1_paths = self.sample_info['r1'].tolist()
-            self.r2_paths = self.sample_info['r2'].tolist()
+            self.treatments = self.samples_info['treatment']
+            self.r1_paths = self.samples_info['r1'].tolist()
+            self.r2_paths = self.samples_info['r2'].tolist()
             self.r1_prefixes = self.get_r1_prefixes()
             self.r2_prefixes = self.get_r2_prefixes()
             self.fasta_paths = None
         else:
-            self.treatments = self.sample_info['treatment']
+            self.treatments = self.samples_info['treatment']
             self.r1_paths = None
             self.r2_paths = None
             self.r1_prefixes = None
             self.r2_prefixes = None
-            self.fasta_paths = self.sample_info['fasta'].tolist()
+            self.fasta_paths = self.samples_info['fasta'].tolist()
 
         self.target_files = self.get_target_files()
 
@@ -271,7 +117,7 @@ class TRNASeqWorkflow(WorkflowSuperClass):
             min_header = ['sample', 'fasta']
         missing_columns = []
         for column_title in min_header:
-            if column_title not in self.sample_info.columns:
+            if column_title not in self.samples_info.columns:
                 missing_columns.append(column_title)
         if missing_columns:
             raise ConfigError("The samples_txt file, '%s', is not properly formatted, "
@@ -281,14 +127,14 @@ class TRNASeqWorkflow(WorkflowSuperClass):
 
     def check_sample_names(self):
         """Check that the name of each tRNA-seq library is anvi'o-compliant."""
-        for sample_name in self.sample_info['sample']:
+        for sample_name in self.samples_info['sample']:
             try:
                 u.check_sample_id(sample_name)
             except ConfigError as e:
                 raise ConfigError("While processing the samples_txt file, '%s', "
                                   "anvi'o ran into the following error: %s" % (self.samples_txt_file, e))
 
-        if len(set(self.sample_info['sample'])) != len(self.sample_info['sample']):
+        if len(set(self.samples_info['sample'])) != len(self.samples_info['sample']):
             raise ConfigError("Sample names in the samples_txt file, '%s', must be unique." % self.samples_txt_file)
 
 
@@ -296,8 +142,8 @@ class TRNASeqWorkflow(WorkflowSuperClass):
         """Check the types of sample treatments, which are primarily meant to differentiate
         technical replicates involving different enzymatic treatments to remove nucleotide
         modifications."""
-        if 'treatment' in self.sample_info.columns:
-            treatments = self.sample_info['treatment'].tolist()
+        if 'treatment' in self.samples_info.columns:
+            treatments = self.samples_info['treatment'].tolist()
             unknown_treatments = []
             for treatment in treatments:
                 if treatment not in TRNASeqWorkflow.KNOWN_TREATMENTS:
@@ -332,7 +178,7 @@ class TRNASeqWorkflow(WorkflowSuperClass):
         considering merged or unpaired reads. Allow both absolute and relative paths in
         samples_txt."""
         if self.run_iu_merge_pairs:
-            fastq_paths = self.sample_info['r1'].tolist() + self.sample_info['r2'].tolist()
+            fastq_paths = self.samples_info['r1'].tolist() + self.samples_info['r2'].tolist()
             bad_fastq_paths = []
             for fastq_path in fastq_paths:
                 if os.path.isabs(fastq_path):
@@ -357,7 +203,7 @@ class TRNASeqWorkflow(WorkflowSuperClass):
                             "Here are the first 5 such files that have unconventional file extensions: %s."
                             % (self.samples_txt_file, ', '.join(bad_fastq_names[:5])))
         else:
-            fasta_paths = self.sample_info['fasta'].tolist()
+            fasta_paths = self.samples_info['fasta'].tolist()
             bad_fasta_paths = []
             for fasta_path in fasta_paths:
                 if os.path.isabs(fasta_path):
@@ -403,11 +249,11 @@ class TRNASeqWorkflow(WorkflowSuperClass):
         identifiers (random nucleotides). The user should provide these sequences in samples_txt.
         This function converts read 1 prefixes into regex strings that are recognized by
         Illumina-utils."""
-        if 'r1_prefix' not in self.sample_info:
+        if 'r1_prefix' not in self.samples_info:
             return None
 
         r1_prefixes = []
-        for r1_prefix_input in self.sample_info['r1_prefix'].tolist():
+        for r1_prefix_input in self.samples_info['r1_prefix'].tolist():
             r1_prefix = '^'
             for nt in r1_prefix_input:
                 if nt not in self.RECOGNIZED_PREFIX_NTS:
@@ -430,11 +276,11 @@ class TRNASeqWorkflow(WorkflowSuperClass):
         identifiers (random nucleotides). The user should provide these sequences in samples_txt.
         This function converts read 2 prefixes into regex strings that are recognized by
         Illumina-utils."""
-        if 'r2_prefix' not in self.sample_info:
+        if 'r2_prefix' not in self.samples_info:
             return None
 
         r2_prefixes = []
-        for r2_prefix_input in self.sample_info['r2_prefix'].tolist():
+        for r2_prefix_input in self.samples_info['r2_prefix'].tolist():
             r2_prefix = '^'
             for nt in r2_prefix_input:
                 if nt not in self.RECOGNIZED_PREFIX_NTS:

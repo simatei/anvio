@@ -1,5 +1,3 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 """Module to submit/track jobs for SUN Grid Engine"""
 
 import os
@@ -18,8 +16,7 @@ from anvio.errors import ConfigError
 from anvio.terminal import pretty_print as pp
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -249,7 +246,7 @@ class SGE:
                             found = True
                             info_dict[s] += 1
                     if not found:
-                        raise ConfigError("Unknown state for qstat: '%s' (known states: '%s')"\
+                        raise ConfigError("Unknown state for qstat: '%s' (known states: '%s')"
                                  % (state, ', '.join(list(info_dict.keys()))))
 
                 line_no += 1
@@ -257,4 +254,3 @@ class SGE:
                 break
 
         return info_dict
-

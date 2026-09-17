@@ -1,5 +1,3 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 """
     Classes to create, access, and/or populate contigs, tRNASeq, and profile databases.
 """
@@ -13,9 +11,12 @@ import json
 import numpy
 import random
 import argparse
+import datetime
 import textwrap
+import threading
 import itertools
 import scipy.signal
+import pandas as pd
 
 # multiprocess is a fork of multiprocessing that uses the dill serializer instead of pickle
 # using the multiprocessing module directly results in a pickling error in Python 3.10 which
@@ -26,6 +27,7 @@ import scipy.signal
 import multiprocess as multiprocessing
 
 from io import StringIO
+from functools import wraps
 from collections import Counter
 
 import anvio
@@ -51,12 +53,14 @@ from anvio.tables.genecalls import TablesForGeneCalls
 from anvio.tables.ntpositions import TableForNtPositions
 from anvio.tables.miscdata import TableForItemAdditionalData
 from anvio.tables.miscdata import TableForLayerAdditionalData
+from anvio.tables.miscdata import TableForLayerOrders
 from anvio.tables.kmers import KMerTablesForContigsAndSplits
 from anvio.tables.genelevelcoverages import TableForGeneLevelCoverages
 from anvio.tables.contigsplitinfo import TableForContigsInfo, TableForSplitsInfo
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+from anvio.pangenomegraphmanager import PangenomeGraphManager
+
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -78,7 +82,8 @@ class DBClassFactory:
                            'contigs': ContigsDatabase,
                            'trnaseq': TRNASeqDatabase,
                            'pan': PanDatabase,
-                           'genes': GenesDatabase}
+                           'genes': GenesDatabase,
+                           'pan-graph': PanGraphDatabase}
 
     def get_db_class(self, db_path):
         db_type = utils.get_db_type(db_path)
@@ -94,7 +99,107 @@ class DBClassFactory:
         return anvio_db_class(db_path)
 
 
+class LazyProperty:
+    """A descriptor that implements lazy-loading property pattern.
+
+    It will only load data when the property is accessed for the first time,
+    then caches the result for future accesses.
+    """
+
+    def __init__(self, loader_method):
+        self.loader_method = loader_method
+        self.attr_name = loader_method.__name__
+        self._lock = threading.Lock()
+
+    def __get__(self, instance, owner):
+        if instance is None:
+            return self
+
+        if not hasattr(instance, '_lazy_loaded_data'):
+            with self._lock:
+                if not hasattr(instance, '_lazy_loaded_data'):
+                    instance._lazy_loaded_data = {}
+
+        if self.attr_name not in instance._lazy_loaded_data:
+            with self._lock:
+                if self.attr_name not in instance._lazy_loaded_data:
+                    instance._lazy_loaded_data[self.attr_name] = self.loader_method(instance)
+
+        return instance._lazy_loaded_data[self.attr_name]
+
+
+def LazyProgress(message):
+    """Decorator to wrap functions with progress handling (please fasten your seatbelt).
+
+    This is a necessary function since lazy loading the code does not always follow a linear
+    path. For instance a progress instance starts, then the code reaches to a variable that
+    needs to be load lazily, and in the function it loads it there is a `self.progress.new`
+    call that really complicates everything. With this decorator + wrapper solution we are
+    reaching in new depths in anvi'o codebase with technically sound hacks, and implement
+    a logic that can work with every case of 'progress'. Well, fingers crossed.
+    """
+
+    def decorator(func):
+        @wraps(func)
+        def wrapper(self, *args, **kwargs):
+            # Pre-call logic that prepares to 'append' to the existing progress,
+            # or creating a new one depending on what is going on in this context.
+            existing_progress_message = None
+            started_new = False
+
+            if hasattr(self.progress, 'pid') and self.progress.pid:
+                existing_progress_message = self.progress.msg
+                self.progress.update(f' [Lazy loading {message}]')
+            else:
+                self.progress.new(f'Loading {message}')
+                self.progress.update('...')
+                started_new = True
+
+            try:
+                result = func(self, *args, **kwargs)
+            finally:
+                # Post-call logic to finalize things by either ending a new
+                # progress item, or returning the old progress message to its
+                # rightful owner
+                if existing_progress_message:
+                    self.progress.update(existing_progress_message)
+                elif started_new:
+                    self.progress.end()
+
+            return result
+        return wrapper
+    return decorator
+
+
 class ContigsSuperclass(object):
+    """A superclass for operations on contigs databases with lazy loading optimization.
+
+    This class provides access to various data structures from anvi'o contigs databases.
+    To improve its performance, most data is loaded lazily (as in, only retrieved from
+    the database when first accessed, then cached in memory for subsequent use).
+
+    At the time of writing this comment, lazy-loaded properties of the class included:
+        - splits_basic_info: Basic information about splits
+        - genes_in_splits: Gene-to-split mappings
+        - contigs_basic_info: Basic information about contigs
+        - genes_in_contigs_dict: Gene-to-contig mappings
+        - nt_positions_info: Nucleotide position information
+        - hmm_sources_info: HMM search source information
+        - And several others (not going through all here since there will be more over time)
+
+    Usage:
+        >>> contigs = ContigsSuperclass(args)
+        >>> # Data is loaded only when accessed:
+        >>> splits = contigs.splits_basic_info  # Triggers database query
+        >>> splits_again = contigs.splits_basic_info  # Uses cached data
+
+    Note:
+        The first access to any lazy-loaded property will trigger a database query
+        and may take some time depending on the size of your database and the
+        complexity of the data being loaded. We have progress bars to help both programmers
+        and users to track that, but more may be needed.
+
+    """
     def __init__(self, args, r=run, p=progress):
         self.args = args
         self.run = r
@@ -112,34 +217,11 @@ class ContigsSuperclass(object):
         if hasattr(self.args, 'split_names_of_interest'):
             self.split_names_of_interest = set(self.args.split_names_of_interest)
 
+        # Initialize minimal required attributes
         self.a_meta = {}
 
-        self.splits_basic_info = {}
-        self.splits_taxonomy_dict = {}
-        self.split_sequences = {}
-        self.contigs_basic_info = {}
-        self.nt_positions_info = {}
 
-        self.contig_sequences = {}
-        self.gene_caller_ids_included_in_contig_sequences_initialized = set([])
-
-        self.genes_in_contigs_dict = {}
-        self.gene_lengths = {}
-        self.contig_name_to_genes = {}
-        self.genes_in_splits = {} # keys of this dict are NOT gene caller ids. they are ids for each entry.
-        self.split_name_to_genes_in_splits_entry_ids = {} # for fast access to all self.genes_in_splits entries for a given split
-        self.gene_callers_id_to_split_name_dict = {} # for fast access to a split name that contains a given gene callers id
-
-        self.gene_function_call_sources = []
-        self.gene_function_calls_dict = {}
-        self.gene_function_calls_initiated = False
-
-        self.hmm_sources_info = {}
-        self.hmm_searches_dict = {}   # <--- upon initiation, this dict only keeps hmm hits for non-singlecopy
-        self.hmm_searches_header = [] #      gene searches... single-copy gene info is accessed through completeness.py
-
-        self.singlecopy_gene_hmm_sources = set([])
-        self.non_singlecopy_gene_hmm_sources = set([])
+        self._initialize_minimal_data()
 
         # now all items are initialized, we will check whether we are being initialized from within
         # an object that is in `pan` or `manual` mode, neither of which will have a contigs database
@@ -149,100 +231,270 @@ class ContigsSuperclass(object):
         if D('mode') == 'pan' or D('mode') == 'functional' or D('mode') == 'manual':
             return
 
+
+    def _initialize_minimal_data(self):
+        """Initialize only the essential data needed for basic functionality.
+
+           This method loads only the most basic metadata required for the class
+           to function. All other data structures are loaded lazily when first
+           accessed to improve initialization performance.
+
+           Loads:
+               - Basic database metadata
+               - Database connection verification
+               - Essential configuration values
+               - AND THAT'S IT.
+        """
+        # Basic metadata that's always needed
         A = lambda x: self.args.__dict__[x] if x in self.args.__dict__ else None
         self.contigs_db_path = A('contigs_db')
 
         if not self.contigs_db_path:
             raise ConfigError("Someone (hopefully, you) is trying to initialize the Contigs Super Class without a contigs database path. "
-                              "There are many ways this can happen, but .. do you think you were trying to run anvio-interactive in "
-                              "manual mode but without a --manual flag right before this? Just a gut feeling... No? Maybe you created "
-                              "an instance of the profile superclass without a `contigs_db` argument in the namespace? No? Well, then we "
-                              "may be in a really big trouble. Please run what you did before seeing this again with a `--debug` flag, "
-                              "and send us an e-mail :(")
+                            "There are many ways this can happen, but .. do you think you were trying to run anvio-interactive in "
+                            "manual mode but without a --manual flag right before this? Just a gut feeling... No? Maybe you created "
+                            "an instance of the profile superclass without a `contigs_db` argument in the namespace? No? Well, then we "
+                            "may be in a really big trouble. Please run what you did before seeing this again with a `--debug` flag, "
+                            "and send us an e-mail :(")
 
         filesnpaths.is_file_exists(self.contigs_db_path)
 
-        self.progress.new('Loading the contigs DB')
-        self.progress.update('...')
-
+        # Load basic meta information
         contigs_db = ContigsDatabase(self.contigs_db_path, run=self.run, progress=self.progress)
-
         self.a_meta = contigs_db.meta
 
-        self.a_meta['creation_date'] = utils.get_time_to_date(self.a_meta['creation_date']) if 'creation_date' in self.a_meta else 'unknown'
-
-        ####################################################################################
-        # MINDFULLY READING STUFF FROM THE DATABASE
-        ####################################################################################
-        # read SPLITS and GENES basic information.
-        self.splits_basic_info = contigs_db.db.smart_get(t.splits_info_table_name, 'split', self.split_names_of_interest, progress=self.progress)
-        self.genes_in_splits = contigs_db.db.smart_get(t.genes_in_splits_table_name, 'split', self.split_names_of_interest, progress=self.progress)
-
-        # if there are no splits names of interest, contig names of interest will be an empty set.
-        # that's OK, because `smart_get` will take care of it.
-        contig_names_of_interest = set([self.splits_basic_info[s]['parent'] for s in self.split_names_of_interest])
-
-        # read CONTIGS and GENES basic information.
-        self.contigs_basic_info = contigs_db.db.smart_get(t.contigs_info_table_name, 'contig', contig_names_of_interest, string_the_key=True, progress=self.progress)
-        self.genes_in_contigs_dict = contigs_db.db.smart_get(t.genes_in_contigs_table_name, 'contig', contig_names_of_interest, progress=self.progress)
-
-        # because this table is as dumb as Eric, it needs some special attention
-        if self.split_names_of_interest:
-            self.progress.update('Reading **SOME** entries in the nucleotide positions info table :)')
-            where_clause = """contig_name IN (%s)""" % ','.join(['"%s"' % c for c in contig_names_of_interest])
-            for contig_name, nt_positions_info in contigs_db.db.get_some_rows_from_table(t.nt_position_info_table_name, where_clause=where_clause):
-                self.nt_positions_info[contig_name] = utils.convert_binary_blob_to_numpy_array(nt_positions_info, 'uint8')
+        if 'creation_date' in self.a_meta:
+            self.a_meta['creation_date'] = utils.get_time_to_date(self.a_meta['creation_date'])
         else:
-            self.progress.update('Reading **ALL** entries in the nucleotide positions info table :(')
-            for contig_name, nt_positions_info in contigs_db.db.get_all_rows_from_table(t.nt_position_info_table_name):
-                self.nt_positions_info[contig_name] = utils.convert_binary_blob_to_numpy_array(nt_positions_info, 'uint8')
-        ####################################################################################
-        # /MINDFULLY READING STUFF FROM THE DATABASE
-        ####################################################################################
-
-        self.progress.update('Populating gene lengths dict')
-        self.gene_lengths = dict([(g, (self.genes_in_contigs_dict[g]['stop'] - self.genes_in_contigs_dict[g]['start'])) for g in self.genes_in_contigs_dict])
-
-        self.progress.update('Populating contig name to gene IDs dict')
-        for contig_name in self.contigs_basic_info:
-            self.contig_name_to_genes[contig_name] = set([])
-        for gene_unique_id in self.genes_in_contigs_dict:
-            e = self.genes_in_contigs_dict[gene_unique_id]
-            self.contig_name_to_genes[e['contig']].add((gene_unique_id, e['start'], e['stop']), )
-
-
-        self.progress.update('Identifying HMM searches for single-copy genes and others')
-        self.hmm_sources_info = contigs_db.db.get_table_as_dict(t.hmm_hits_info_table_name)
-        for hmm_source in self.hmm_sources_info:
-            self.hmm_sources_info[hmm_source]['genes'] = sorted([g.strip() for g in self.hmm_sources_info[hmm_source]['genes'].split(',')])
-
-        self.singlecopy_gene_hmm_sources = set([s for s in list(self.hmm_sources_info.keys()) if self.hmm_sources_info[s]['search_type'] == 'singlecopy'])
-        self.non_singlecopy_gene_hmm_sources = set([s for s in list(self.hmm_sources_info.keys()) if self.hmm_sources_info[s]['search_type'] != 'singlecopy'])
-
-        self.progress.update('Generating "split name" to "gene entry ids" mapping dict')
-        for entry_id in self.genes_in_splits:
-            split_name = self.genes_in_splits[entry_id]['split']
-            if split_name in self.split_name_to_genes_in_splits_entry_ids:
-                self.split_name_to_genes_in_splits_entry_ids[split_name].add(entry_id)
-            else:
-                self.split_name_to_genes_in_splits_entry_ids[split_name] = set([entry_id])
-
-        for split_name in self.splits_basic_info:
-            if split_name not in self.split_name_to_genes_in_splits_entry_ids:
-                self.split_name_to_genes_in_splits_entry_ids[split_name] = set([])
-
-        self.progress.update('Generating "gene caller id" to "split name" mapping dict')
-        for entry in list(self.genes_in_splits.values()):
-            self.gene_callers_id_to_split_name_dict[entry['gene_callers_id']] = entry['split']
-
-        self.progress.end()
+            self.a_meta['creation_date'] = 'unknown'
 
         contigs_db.disconnect()
+
+        # initialize the container for attributes that will be lazy loaded by LazyProperty descriptors
+        # when needed
+        self._lazy_loaded_data = {}
+
+        # Initialize other directly accessible attributes
+        self.split_sequences = {}
+        self.contig_sequences = {}
+        self.gene_caller_ids_included_in_contig_sequences_initialized = set([])
+        self.splits_taxonomy_dict = {}
+        self.gene_function_call_sources = []
+        self.gene_function_calls_dict = {}
+        self.gene_function_calls_initiated = False
+        self.hmm_searches_dict = {}
+        self.hmm_searches_header = []
 
         self.run.info('Contigs DB', 'Initialized: %s (v. %s)' % (self.contigs_db_path, anvio.__contigs__version__))
 
 
+    @LazyProperty
+    @LazyProgress('splits basic info')
+    def splits_basic_info(self):
+        """Lazily load basic information about splits."""
+
+        contigs_db = ContigsDatabase(self.contigs_db_path)
+
+        # Read SPLITS basic information
+        splits_basic_info = contigs_db.db.smart_get(t.splits_info_table_name, 'split',
+                                                 self.split_names_of_interest, progress=self.progress)
+
+        contigs_db.disconnect()
+
+        return splits_basic_info
+
+
+    @LazyProperty
+    @LazyProgress('genes in splits')
+    def genes_in_splits(self):
+        """Lazily load information about genes in splits."""
+
+        contigs_db = ContigsDatabase(self.contigs_db_path)
+
+        # Read GENES in splits information
+        genes_in_splits = contigs_db.db.smart_get(t.genes_in_splits_table_name, 'split',
+                                               self.split_names_of_interest, progress=self.progress,
+                                               error_if_no_data=False)
+
+        contigs_db.disconnect()
+
+        return genes_in_splits
+
+
+    @LazyProperty
+    @LazyProgress('contigs basic info')
+    def contigs_basic_info(self):
+        """Lazily load basic information about contigs."""
+
+        # Determine contigs of interest based on splits (if any)
+        if self.split_names_of_interest:
+            contig_names_of_interest = set([self.splits_basic_info[s]['parent'] for s in self.split_names_of_interest])
+        else:
+            # When no splits are specified, we want all contigs
+            contig_names_of_interest = set([])
+
+        contigs_db = ContigsDatabase(self.contigs_db_path)
+
+        # Read CONTIGS basic information
+        contigs_basic_info = contigs_db.db.smart_get(t.contigs_info_table_name, 'contig',
+                                                  contig_names_of_interest, string_the_key=True,
+                                                  progress=self.progress)
+
+        contigs_db.disconnect()
+
+        return contigs_basic_info
+
+
+    @LazyProperty
+    @LazyProgress('genes in contigs')
+    def genes_in_contigs_dict(self):
+        """Lazily load information about genes in contigs."""
+
+        # Determine contigs of interest based on splits (if any)
+        if self.split_names_of_interest:
+            contig_names_of_interest = set([self.splits_basic_info[s]['parent'] for s in self.split_names_of_interest])
+        else:
+            # When no splits are specified, we want all contigs
+            contig_names_of_interest = set([])
+
+        contigs_db = ContigsDatabase(self.contigs_db_path)
+
+        # Read GENES in contigs information
+        genes_in_contigs_dict = contigs_db.db.smart_get(t.genes_in_contigs_table_name, 'contig',
+                                                     contig_names_of_interest, progress=self.progress,
+                                                     error_if_no_data=False)
+
+        contigs_db.disconnect()
+
+        return genes_in_contigs_dict
+
+
+    @LazyProperty
+    @LazyProgress('nucleotide positions info')
+    def nt_positions_info(self):
+        """Lazily load nucleotide positions info."""
+
+        nt_positions_info = {}
+        contigs_db = ContigsDatabase(self.contigs_db_path)
+
+        # Get the list of contig names we're interested in
+        contig_names_of_interest = set([self.splits_basic_info[s]['parent'] for s in self.split_names_of_interest]) if self.split_names_of_interest else set([])
+
+        if contig_names_of_interest:
+            where_clause = """contig_name IN (%s)""" % ','.join(['"%s"' % c for c in contig_names_of_interest])
+            for contig_name, nt_positions_info_data in contigs_db.db.get_some_rows_from_table(t.nt_position_info_table_name, where_clause=where_clause):
+                nt_positions_info[contig_name] = utils.convert_binary_blob_to_numpy_array(nt_positions_info_data, 'uint8')
+        else:
+            for contig_name, nt_positions_info_data in contigs_db.db.get_all_rows_from_table(t.nt_position_info_table_name):
+                nt_positions_info[contig_name] = utils.convert_binary_blob_to_numpy_array(nt_positions_info_data, 'uint8')
+
+        contigs_db.disconnect()
+
+        return nt_positions_info
+
+
+    @LazyProperty
+    @LazyProgress('gene lengths info')
+    def gene_lengths(self):
+        """Lazily calculate gene lengths from genes_in_contigs_dict."""
+
+        gene_lengths = dict([(g, (self.genes_in_contigs_dict[g]['stop'] - self.genes_in_contigs_dict[g]['start']))
+                           for g in self.genes_in_contigs_dict])
+
+        return gene_lengths
+
+
+    @LazyProperty
+    @LazyProgress('contig name to genes mapping')
+    def contig_name_to_genes(self):
+        """Lazily build contig_name_to_genes mapping."""
+
+        contig_name_to_genes = {}
+
+        for contig_name in self.contigs_basic_info:
+            contig_name_to_genes[contig_name] = set([])
+
+        for gene_unique_id in self.genes_in_contigs_dict:
+            e = self.genes_in_contigs_dict[gene_unique_id]
+            contig_name_to_genes[e['contig']].add((gene_unique_id, e['start'], e['stop']), )
+
+        return contig_name_to_genes
+
+
+    @LazyProperty
+    @LazyProgress('split names to genes mapping')
+    def split_name_to_genes_in_splits_entry_ids(self):
+        """Lazily build split_name_to_genes_in_splits_entry_ids mapping."""
+
+        split_name_to_genes_in_splits_entry_ids = {}
+
+        for entry_id in self.genes_in_splits:
+            split_name = self.genes_in_splits[entry_id]['split']
+            if split_name in split_name_to_genes_in_splits_entry_ids:
+                split_name_to_genes_in_splits_entry_ids[split_name].add(entry_id)
+            else:
+                split_name_to_genes_in_splits_entry_ids[split_name] = set([entry_id])
+
+        for split_name in self.splits_basic_info:
+            if split_name not in split_name_to_genes_in_splits_entry_ids:
+                split_name_to_genes_in_splits_entry_ids[split_name] = set([])
+
+        return split_name_to_genes_in_splits_entry_ids
+
+
+    @LazyProperty
+    @LazyProgress('gene caller id to split name mapping')
+    def gene_callers_id_to_split_name_dict(self):
+        """Lazily build gene_callers_id_to_split_name_dict mapping."""
+
+        gene_callers_id_to_split_name_dict = {}
+
+        for entry in list(self.genes_in_splits.values()):
+            gene_callers_id_to_split_name_dict[entry['gene_callers_id']] = entry['split']
+
+        return gene_callers_id_to_split_name_dict
+
+
+    @LazyProperty
+    @LazyProgress('HMM sources info')
+    def hmm_sources_info(self):
+        """Lazily load HMM sources info."""
+
+        contigs_db = ContigsDatabase(self.contigs_db_path)
+        hmm_sources_info = contigs_db.db.get_table_as_dict(t.hmm_hits_info_table_name)
+
+        for hmm_source in hmm_sources_info:
+            hmm_sources_info[hmm_source]['genes'] = sorted([g.strip() for g in hmm_sources_info[hmm_source]['genes'].split(',')])
+
+        contigs_db.disconnect()
+
+        return hmm_sources_info
+
+
+    @LazyProperty
+    @LazyProgress('SCG HMM sources')
+    def singlecopy_gene_hmm_sources(self):
+        """Lazily identify singlecopy gene HMM sources."""
+        # If hmm_sources_info isn't loaded yet, we can't identify sources, and this is our way
+        # to explicitly esnure the dependency is loaded:
+        _ = self.hmm_sources_info
+
+        return set([s for s in list(self.hmm_sources_info.keys()) if self.hmm_sources_info[s]['search_type'] == 'singlecopy'])
+
+
+    @LazyProperty
+    @LazyProgress('Non-SCG HMM sources')
+    def non_singlecopy_gene_hmm_sources(self):
+        """Lazily identify non-singlecopy gene HMM sources."""
+        # If hmm_sources_info isn't loaded yet, we can't identify sources, and this is our way
+        # to explicitly esnure the dependency is loaded:
+        _ = self.hmm_sources_info
+
+        return set([s for s in list(self.hmm_sources_info.keys()) if self.hmm_sources_info[s]['search_type'] != 'singlecopy'])
+
+
     def init_splits_taxonomy(self, t_level='t_genus'):
+        """Initialize splits taxonomy for the given level."""
         if not self.contigs_db_path:
             return
 
@@ -271,6 +523,7 @@ class ContigsSuperclass(object):
 
 
     def init_contig_sequences(self, min_contig_length=0, gene_caller_ids_of_interest=set([]), split_names_of_interest=set([]), contig_names_of_interest=set([])):
+        """Load contig sequences into memory."""
         contigs_db = ContigsDatabase(self.contigs_db_path)
 
         if not len(split_names_of_interest) and not len(gene_caller_ids_of_interest) and not len(contig_names_of_interest):
@@ -319,11 +572,9 @@ class ContigsSuperclass(object):
         # know which gene caller ids they represent if only a subset of contigs
         # were requested:
         if subset_provided:
-            self.gene_caller_ids_included_in_contig_sequences_initialized = set(contigs_db.db.smart_get(t.genes_in_contigs_table_name, 'contig', contig_names_of_interest, string_the_key=False, progress=self.progress).keys())
+            self.gene_caller_ids_included_in_contig_sequences_initialized = set(contigs_db.db.smart_get(t.genes_in_contigs_table_name, 'contig', contig_names_of_interest, string_the_key=False, progress=self.progress, error_if_no_data=False).keys())
         else:
             self.gene_caller_ids_included_in_contig_sequences_initialized = set(self.genes_in_contigs_dict.keys())
-
-        self.progress.end()
 
         if subset_provided:
             self.run.warning(f"Someone asked the Contigs Superclass to initialize only a subset of contig sequences. "
@@ -331,10 +582,13 @@ class ContigsSuperclass(object):
                              f"you. Just FYI, this class will only know about {P('contig sequence', len(contig_names_of_interest))} "
                              f"instead of all the things in the database.", header="THE MORE YOU KNOW 🌈", lc='yellow')
 
+        self.progress.end()
         contigs_db.disconnect()
+
 
         self.progress.new('Filtering contig sequences')
         self.progress.update('Identifying contigs shorter than M')
+
         contigs_shorter_than_M = set([c for c in self.contigs_basic_info if self.contigs_basic_info[c]['length'] < min_contig_length])
 
         self.progress.update('Filtering out shorter contigs')
@@ -382,6 +636,9 @@ class ContigsSuperclass(object):
                 raise ConfigError("If you are sending a data dictionary to expand with function summaries "
                                   "per split, then you also need to send a keys dictionary to be expanded.")
 
+        # Make sure split_name_to_genes_in_splits_entry_ids is loaded
+        _ = self.split_name_to_genes_in_splits_entry_ids
+
         # learn the number of categories for the function source
         function_source_categories = set([])
         for entry in self.gene_function_calls_dict.values():
@@ -428,6 +685,7 @@ class ContigsSuperclass(object):
 
 
     def init_split_sequences(self, min_contig_length=0, split_names_of_interest=set([])):
+        """Initialize split sequences by extracting them from contig sequences."""
         if not len(split_names_of_interest):
             split_names_of_interest = self.split_names_of_interest
 
@@ -467,7 +725,7 @@ class ContigsSuperclass(object):
                                   "contained %d split names. Note that if you have been using a `min_contig_length` cutoff "
                                   "that may have resulted in the removal of your splits from the primary dict of splits. "
                                   "Regardless, here is one of the split names that you requested and were missing: '%s'. "
-                                  "And here is one found in the splits basic info dict: '%s'." % \
+                                  "And here is one found in the splits basic info dict: '%s'." %
                                                 (len(missing_split_names), len(split_names_of_interest), len(self.splits_basic_info),
                                                  missing_split_names[0], list(self.splits_basic_info.keys())[0]))
 
@@ -497,14 +755,21 @@ class ContigsSuperclass(object):
 
 
     def init_non_singlecopy_gene_hmm_sources(self, split_names_of_interest=set([]), return_each_gene_as_a_layer=False):
+        """Initialize HMM sources for non-singlecopy genes."""
         if not len(split_names_of_interest):
             split_names_of_interest = self.split_names_of_interest
+
+        # Make sure non_singlecopy_gene_hmm_sources is loaded
+        _ = self.non_singlecopy_gene_hmm_sources
 
         if not self.contigs_db_path or not len(self.non_singlecopy_gene_hmm_sources):
             return
 
         self.progress.new('Initializing non-single-copy HMM sources')
         self.progress.update('...')
+
+        # Make sure hmm_sources_info is loaded
+        _ = self.hmm_sources_info
 
         non_singlecopy_gene_hmm_info_dict = {}
         for source in self.non_singlecopy_gene_hmm_sources:
@@ -555,6 +820,7 @@ class ContigsSuperclass(object):
                 # populate hmm_searches_dict with hmm_hit and unique identifier (see #180):
                 self.hmm_searches_dict[e['split']][hmm_source].append((hmm_hit['gene_name'], hmm_hit['gene_unique_identifier']),)
 
+        contigs_db.disconnect()
         self.progress.end()
 
 
@@ -568,6 +834,9 @@ class ContigsSuperclass(object):
         =====
         - If you plan on calling this function many times, consider instead `self.get_gene_info_for_each_position`
         """
+
+        # Make sure nt_positions_info is loaded
+        _ = self.nt_positions_info
 
         if (not self.a_meta['genes_are_called']) or \
            (not contig_name in self.nt_positions_info) or \
@@ -592,18 +861,7 @@ class ContigsSuperclass(object):
 
 
     def init_functions(self, requested_sources=[], dont_panic=False):
-        """This method initializes a dictionary of function calls.
-
-        It establishes the following attributes:
-            self.gene_function_call_sources     a list of functional annotation sources
-            self.gene_function_calls_dict       a dictionary of structure (accession, function, evalue) = self.gene_function_calls_dict[gene_callers_id][source]
-                                                (the tuple can be None if there is no annotation from that source for the gene call)
-
-        If requested_sources are provided, the dictionary only includes gene calls from those sources.
-        If self.split_names_of_interest has a value, the dictionary only includes gene calls from those splits.
-
-        Afterwards, it sets self.gene_function_calls_initiated to True.
-        """
+        """Initialize gene functions dictionary."""
         if not self.contigs_db_path:
             return
 
@@ -622,7 +880,10 @@ class ContigsSuperclass(object):
         else:
             self.gene_function_call_sources = gene_function_sources_in_db
 
+        # Make sure we have gene_callers_id_to_split_name_dict if needed
         if self.split_names_of_interest:
+            _ = self.gene_callers_id_to_split_name_dict
+
             gene_caller_ids_of_interest = set(self.genes_in_contigs_dict.keys())
             where_clauses.append('''gene_callers_id IN (%s)''' % (', '.join([f"{g}" for g in gene_caller_ids_of_interest])))
         else:
@@ -644,13 +905,21 @@ class ContigsSuperclass(object):
             if gene_callers_id not in self.gene_function_calls_dict:
                 self.gene_function_calls_dict[gene_callers_id] = dict([(s, None) for s in self.gene_function_call_sources])
 
-            if self.gene_function_calls_dict[gene_callers_id][source] and e_value:
-                if self.gene_function_calls_dict[gene_callers_id][source][2] < e_value:
-                    # 'what we have:', self.gene_function_calls_dict[gene_callers_id][source]
-                    # 'rejected    :', ('%s :: %s' % (function if function else 'unknown', accession), e_value)
-                    continue
-
             entry = (accession, '%s' % (function if function else 'unknown'), e_value)
+
+            if self.gene_function_calls_dict[gene_callers_id][source]:
+                if anvio.RETURN_ALL_FUNCTIONS_FROM_SOURCE_FOR_EACH_GENE:
+                    previous_entry_acc, previous_entry_func, previous_entry_evalue = self.gene_function_calls_dict[gene_callers_id][source]
+                    combined_acc = f"{previous_entry_acc}!!!{accession}"
+                    combined_func = f"{previous_entry_func}!!!{entry[1]}"
+                    combined_evalue = f"{previous_entry_evalue}!!!{e_value}"
+                    entry = (combined_acc, combined_func, combined_evalue)
+                else:
+                    if e_value and self.gene_function_calls_dict[gene_callers_id][source][2] < e_value:
+                        # 'what we have:', self.gene_function_calls_dict[gene_callers_id][source]
+                        # 'rejected    :', ('%s :: %s' % (function if function else 'unknown', accession), e_value)
+                        continue
+
             self.gene_function_calls_dict[gene_callers_id][source] = entry
 
         contigs_db.disconnect()
@@ -661,6 +930,7 @@ class ContigsSuperclass(object):
 
 
     def list_function_sources(self):
+        """List function sources in the contigs database."""
         ContigsDatabase(self.contigs_db_path).list_function_sources()
 
 
@@ -690,40 +960,65 @@ class ContigsSuperclass(object):
             else:
                 self.progress.reset()
                 raise ConfigError("Some of the functional sources you requested are missing from the contigs database '%s'. Here "
-                                  "they are (or here it is, whatever): %s." % \
+                                  "they are (or here it is, whatever): %s." %
                                                  (self.contigs_db_path, ', '.join(["'%s'" % s for s in missing_sources])))
+        else:
+            # if we are here, we have all the sources present
+            return sources
 
 
-    def search_for_gene_functions(self, search_terms, requested_sources=None, verbose=False, full_report=False):
+    def search_for_gene_functions(self, search_terms, requested_sources=None, verbose=False, full_report=False, delimiter=',', case_sensitive=False, exact_match=False, genes_as_split_names=False):
+        """Search for gene functions matching the given terms."""
         if not isinstance(search_terms, list):
             raise ConfigError("Search terms must be of type 'list'")
+
+        if requested_sources:
+            if isinstance(requested_sources, str):
+                requested_sources = list(set([source.strip() for source in requested_sources.split(delimiter)]))
+            elif isinstance(requested_sources, list):
+                pass
+            else:
+                raise ConfigError("Requested sources for annotations must be of type 'list' or 'str'")
 
         self.check_functional_annotation_sources(requested_sources)
 
         search_terms = [s.strip() for s in search_terms]
 
         if len([s.strip().lower() for s in search_terms]) != len(set([s.strip().lower() for s in search_terms])):
-            raise ConfigError("Please do not use the same search term twice :/ Becasue, reasons. You know.")
+            raise ConfigError("Please do not use the same search term twice :/ Because, reasons. You know.")
 
         for search_term in search_terms:
             if not len(search_term) >= 3:
                 raise ConfigError("A search term cannot be less than three characters")
 
-        self.run.info('Search terms', '%d found' % (len(search_terms)))
+        self.run.info('Search terms', f"{len(search_terms)} found: '{'|'.join(search_terms)}'")
+        self.run.info("Case sensitive search?", "True" if case_sensitive else "False")
+        self.run.info("Exact match?", "True" if exact_match else "False")
         matching_gene_caller_ids = dict([(search_term, {}) for search_term in search_terms])
-        matching_accession_calls = dict([(search_term, {}) for search_term in search_terms])
-        matching_function_calls = dict([(search_term, {}) for search_term in search_terms])
         split_names = dict([(search_term, {}) for search_term in search_terms])
         full_report = []
 
         contigs_db = ContigsDatabase(self.contigs_db_path)
 
+        # Make sure gene_callers_id_to_split_name_dict is loaded
+        _ = self.gene_callers_id_to_split_name_dict
+
         for search_term in search_terms:
             self.progress.new('Search functions')
             self.progress.update('Searching for term "%s"' % search_term)
 
-            query = '''select gene_callers_id, source, accession, function from gene_functions where (function LIKE "%%''' \
-                            + search_term + '''%%" OR accession LIKE "%%''' + search_term + '''%%")'''
+            if case_sensitive:
+                contigs_db.db._exec('PRAGMA case_sensitive_like=ON;')
+            else:
+                contigs_db.db._exec('PRAGMA case_sensitive_like=OFF;')
+
+            if exact_match:
+                query = '''select gene_callers_id, source, accession, function from gene_functions where (function = "''' \
+                                + search_term + '''" OR accession = "''' + search_term + '''")'''
+            else:
+                query = '''select gene_callers_id, source, accession, function from gene_functions where (function LIKE "%%''' \
+                                + search_term + '''%%" OR accession LIKE "%%''' + search_term + '''%%")'''
+
             if requested_sources:
                 query += ''' AND source IN (%s);''' % (', '.join(["'%s'" % s for s in requested_sources]))
             else:
@@ -731,26 +1026,39 @@ class ContigsSuperclass(object):
 
             response = contigs_db.db._exec(query).fetchall()
 
-            # the resopnse now contains all matching gene calls found in the contigs database. this may cause an issue
+            # the response now contains all matching gene calls found in the contigs database. this may cause an issue
             # (just like the one reported here: https://github.com/merenlab/anvio/issues/1515) if the user is working
             # with only a subset of splits in the contigs database (for instance through `anvi-refine`). here we will
             # remove gene calls for which we don't have a split name associated:
             response = [r for r in response if r[0] in self.gene_callers_id_to_split_name_dict]
 
             # now we are good to go with extending the report
-            full_report.extend([(r[0], r[1], r[2], r[3], search_term, self.gene_callers_id_to_split_name_dict[r[0]]) for r in response])
-
             matching_gene_caller_ids[search_term] = set([m[0] for m in response])
-            matching_accession_calls[search_term] = list(set([m[2] for m in response]))
-            matching_function_calls[search_term] = list(set([m[3] for m in response]))
-            split_names[search_term] = [self.gene_callers_id_to_split_name_dict[gene_callers_id] for gene_callers_id in matching_gene_caller_ids[search_term]]
+            if genes_as_split_names:
+                split_names[search_term] = [f"g_{gene_callers_id}" for gene_callers_id in matching_gene_caller_ids[search_term]]
+                full_report.extend([(r[0], r[1], r[2], r[3], search_term, f"g_{r[0]}") for r in response])
+            else:
+                split_names[search_term] = [self.gene_callers_id_to_split_name_dict[gene_callers_id] for gene_callers_id in matching_gene_caller_ids[search_term]]
+                full_report.extend([(r[0], r[1], r[2], r[3], search_term, self.gene_callers_id_to_split_name_dict[r[0]]) for r in response])
 
             self.progress.end()
 
-            if len(matching_gene_caller_ids):
-                self.run.info('Matches', '%d unique gene calls contained the search term "%s"' % (len(matching_gene_caller_ids[search_term]), search_term))
+            if len(full_report):
+                self.run.info('Matches', '%d unique genes contained the search term "%s"' % (len(set([e[0] for e in full_report if e[4] == search_term])), search_term), nl_before=1)
                 if verbose:
-                    self.run.warning('\n'.join(matching_function_calls[search_term][0:25]), header="Matching names for '%s' (up to 25)" % search_term, raw=True, lc='cyan')
+                    observed_functions = set([])
+                    self.run.warning('', header="Sneak peak into matching functions (up to 25)", raw=True, lc='cyan')
+                    matches = [e for e in full_report if e[4] == search_term]
+                    for entry in random.sample(matches, len(matches)):
+                        if entry[3] in observed_functions:
+                            continue
+                        else:
+                            self.run.info_single(f"{'; '.join(entry[3].split('!!!'))} :: {'; '.join(entry[2].split('!!!'))} within '{entry[1]}'", mc='cyan', cut_after=0)
+
+                        observed_functions.add(entry[3])
+
+                        if len(observed_functions) == 25:
+                            break
             else:
                 self.run.info('Matches', 'No matches found the search term "%s"' % (search_term), mc='red')
 
@@ -758,6 +1066,41 @@ class ContigsSuperclass(object):
         self.progress.end()
 
         return split_names, full_report
+
+
+    def nt_position_to_gene_caller_id(self, contig_name, position_in_contig):
+        """Returns the gene caller id for a given nucleotide position.
+
+        Parameters
+        ==========
+        contig_name : str
+        position_in_contig : int
+
+        Returns
+        =======
+        gene_callers_id : int
+            The gene call that covers the `position_in_contig` in a given contig.
+            If the `position_in_contig` does not occur in any gene context in
+            `contig_name`, this function will return `-1`
+        """
+
+        if not isinstance(position_in_contig, int):
+            raise ConfigError("get_gene_caller_id_for_position_in_contig :: position_in_contig must be of type 'int'")
+
+        if contig_name not in self.contigs_basic_info:
+            raise ConfigError("Contig name '{contig_name} does not occur in this contigs-db :/'")
+
+        if not self.a_meta['genes_are_called']:
+            raise ConfigError(f"`get_gene_caller_id_for_position_in_contig` is speaking: You wanted to get back the gene call "
+                              f"that occurs at the genome position {position_in_contig}. But it seems genes were not called "
+                              f"for this contigs-db file, therefore that action is not one anvi'o can help you with :/")
+
+        for gene_caller_id in self.genes_in_contigs_dict:
+            gene_call = self.genes_in_contigs_dict[gene_caller_id]
+            if gene_call['contig'] == contig_name and position_in_contig >= gene_call['start'] and position_in_contig < gene_call['stop']:
+                return gene_caller_id
+
+        return -1
 
 
     def get_corresponding_codon_order_in_gene(self, gene_caller_id, contig_name, pos_in_contig):
@@ -782,6 +1125,7 @@ class ContigsSuperclass(object):
         if not isinstance(gene_caller_id, int):
             raise ConfigError("get_corresponding_codon_order_in_gene :: gene_caller_id must be of type 'int'")
 
+
         gene_call = self.genes_in_contigs_dict[gene_caller_id]
 
         if contig_name != gene_call['contig']:
@@ -790,7 +1134,7 @@ class ContigsSuperclass(object):
                               "something must have gone very wrong somewhere in the code ..." % (gene_caller_id, contig_name))
 
         if not pos_in_contig >= gene_call['start'] or not pos_in_contig < gene_call['stop']:
-            raise ConfigError("get_corresponding_codon_order_in_gene :: position %d does not occur in gene call %d :(" \
+            raise ConfigError("get_corresponding_codon_order_in_gene :: position %d does not occur in gene call %d :("
                               % (pos_in_contig, gene_caller_id))
 
         start, stop = gene_call['start'], gene_call['stop']
@@ -808,6 +1152,9 @@ class ContigsSuperclass(object):
 
     def get_gene_start_stops_in_contig(self, contig_name):
         """Return a list of (gene_callers_id, start, stop) tuples for each gene occurring in contig_name"""
+        # Make sure contig_name_to_genes is loaded
+        _ = self.contig_name_to_genes
+
         return self.contig_name_to_genes[contig_name]
 
 
@@ -834,11 +1181,18 @@ class ContigsSuperclass(object):
         # a collection, or it could be everything in the contigs database, etc
         gene_calls_of_interest = set([])
 
+        # Load necessary data if split_names or contig_names are provided
         if split_names:
+            # Make sure split_name_to_genes_in_splits_entry_ids and genes_in_splits are loaded
+            _ = self.split_name_to_genes_in_splits_entry_ids
+
             for split_name in split_names:
                 for entry_id in self.split_name_to_genes_in_splits_entry_ids[split_name]:
                     gene_calls_of_interest.add(self.genes_in_splits[entry_id]['gene_callers_id'])
         elif contig_names:
+            # Make sure contig_name_to_genes is loaded
+            _ = self.contig_name_to_genes
+
             for contig_name in contig_names:
                 for gene_call_id in [t[0] for t in self.contig_name_to_genes[contig_name]]:
                     gene_calls_of_interest.add(gene_call_id)
@@ -886,6 +1240,9 @@ class ContigsSuperclass(object):
           self.get_gene_info_for_each_position
         """
 
+        # Make sure contig_name_to_genes is loaded
+        _ = self.contig_name_to_genes
+
         gene_start_stops_in_contig = self.get_gene_start_stops_in_contig(contig_name)
 
         if not gene_start_stops_in_contig:
@@ -896,6 +1253,91 @@ class ContigsSuperclass(object):
                                     if pos_in_contig >= start and pos_in_contig < stop]
 
         return corresponding_gene_calls
+
+
+    def get_metabolism_estimates_for_a_list_of_genes(self, gene_caller_ids, output_file_prefix=None):
+        """Give this function a bunch of genes, and get back metabolic insights
+
+        Parameters
+        ==========
+        gene_caller_ids : list
+            One or more gene caller ids that occur in this contigs-db
+        output_file_prefix : str
+            If None, the function will simply return supericts. If a string
+            is present, it will generate an output file with estimates
+
+        Returns
+        =======
+        kegg_metabolism_superdict, kofam_hits_superdict : (dict, dict)
+            A tuple of dicts generated by anvio.metabolism.etimate.KeggMetabolismEstimator
+        """
+
+        # we will need this class, and we import it here to avoid circular imports
+        # since dbops is such a popular hub
+        from anvio.metabolism.estimate import KeggMetabolismEstimator
+
+        # let's start by making sure we are not bullshitted by the programmer (or the user)
+        if not isinstance(gene_caller_ids, list):
+            raise ConfigError("The `gene_caller_ids` parameter must be of type `list`.")
+
+        if not len(gene_caller_ids):
+            raise ConfigError("The `gene_caller_ids` list should include at least one gene (obviously).")
+
+        # time to start some reporting
+        self.run.warning(None, header="GETTING METABOLISM FOR A LIST OF GENES", lc='cyan')
+        self.run.info("Total number of genes received", len(gene_caller_ids))
+
+        # we make sure the gene calls have no redundancy
+        gene_caller_ids = list(set(gene_caller_ids))
+
+        self.run.info("Total number of unique genes", len(gene_caller_ids))
+
+        # and all of them do indeed occur in this contigs-db
+        missing_genes = [g for g in gene_caller_ids if g not in self.genes_in_contigs_dict]
+        if len(missing_genes):
+            raise ConfigError(f"Some of the genes in your list (i.e., {len(missing_genes)} of {len(gene_caller_ids)} "
+                              f"total) do not seem to occur in your contigs-db. Something that should never happen, "
+                              f"and anvi'o does not now know to address this :/")
+
+
+        # next, we make sure that we have what it takes to actually do this
+        if not len(self.check_functional_annotation_sources(['KOfam'], dont_panic=True)):
+            raise ConfigError("For this function to work, the contigs-db must included a gene function annotation "
+                              "source for 'KOfam'. It deosn't seem to be the case, but you can solve it by running "
+                              "`anvi-run-kegg-kofams` on your contigs-db.")
+
+        self.run.info("Contigs-db incldues KOfam annotations", True)
+
+        # if KOfam's are not initialized somehow, make sure they are now
+        if 'KOfam' not in self.gene_function_call_sources:
+            self.init_functions(requested_sources=['KOfam'])
+
+        self.run.info("KOfam annotations are initialized", True)
+
+        # now it is time to generate the dataframe of enzymes
+        enzymes_df = pd.DataFrame(columns=["gene_id", "enzyme_accession", "source"])
+        for gene_caller_id in gene_caller_ids:
+            if gene_caller_id in self.gene_function_calls_dict and 'KOfam' in self.gene_function_calls_dict[gene_caller_id] and self.gene_function_calls_dict[gene_caller_id]['KOfam']:
+                enzyme_accession = self.gene_function_calls_dict[gene_caller_id]['KOfam'][0]
+                enzymes_df.loc[len(enzymes_df)] = [gene_caller_id, enzyme_accession, "KOfam"]
+
+        self.run.info("Number of genes wiht KOfam annoations", f"{len(enzymes_df)} ({len(enzymes_df) * 100 / len(gene_caller_ids):.2f}% of all)")
+
+        # get an instance of the metabolism estromator class and recover superdicts
+        args = argparse.Namespace(enzymes_of_interest_df=enzymes_df, output_file_prefix=output_file_prefix)
+        m = KeggMetabolismEstimator(args, run=terminal.Run(verbose=False))
+
+        skip_storing_data = False if output_file_prefix else True
+        metabolism_d, hits_d = m.estimate_metabolism(skip_storing_data=skip_storing_data,
+                                                     return_superdicts=True,
+                                                     prune_superdicts=True)
+
+        metabolic_modules_present = [f"{m} ({metabolism_d['user_defined_enzymes'][m]['pathwise_percent_complete']:.2f}%)" for m in metabolism_d['user_defined_enzymes']]
+        self.run.info("Num entries in metabolism superdict", len(metabolic_modules_present) or 'Zero :(')
+
+        self.run.info("Metabolic modules present", ', '.join(metabolic_modules_present) or 'None :/')
+
+        return (metabolism_d, hits_d)
 
 
     def get_gene_info_for_each_position(self, contig_name, info='all'):
@@ -959,6 +1401,10 @@ class ContigsSuperclass(object):
             column_names = info
 
         output = {}
+
+        if not len(self.contig_sequences):
+            self.init_contig_sequences()
+
         contig_length = len(self.contig_sequences[contig_name]['sequence'])
         data_shape = (contig_length, len(available_info))
 
@@ -970,7 +1416,12 @@ class ContigsSuperclass(object):
         # 'in_coding_gene_call', and 'base_pos_in_codon'. This is done straightforwardly by
         # accessing self.nt_positions_info
 
-        if (not self.a_meta['genes_are_called']) or (not contig_name in self.nt_positions_info) or (not len(self.nt_positions_info[contig_name])):
+        # Make sure nt_positions_info is loaded
+        _ = self.nt_positions_info
+
+        if (not self.a_meta['genes_are_called']) or \
+           (not contig_name in self.nt_positions_info) or \
+           (not len(self.nt_positions_info[contig_name])):
             # In these cases everything gets 0
             pass
         else:
@@ -982,6 +1433,9 @@ class ContigsSuperclass(object):
         # Next, we calculte the next 5 columns. As a first pass, we populate the splice of `data`
         # corresponding to each gene call and set the "gene_caller_id" and "codon_order_in_gene"
         # columns. This first ignores the fact that gene calls may overlap.
+
+        # Make sure contig_name_to_genes is loaded
+        _ = self.contig_name_to_genes
 
         gene_calls = self.get_gene_start_stops_in_contig(contig_name)
 
@@ -1058,10 +1512,42 @@ class ContigsSuperclass(object):
         return sequences
 
 
-    def get_sequences_for_gene_callers_ids(self, gene_caller_ids_list=[], output_file_path=None, reverse_complement_if_necessary=True, include_aa_sequences=False, flank_length=0,
-                                           output_file_path_external_gene_calls=None, simple_headers=False, report_aa_sequences=False, wrap=120, rna_alphabet=False):
+    def get_sequences_for_gene_callers_ids(self, gene_caller_ids_list=[], output_file_path=None, reverse_complement_if_necessary=True,
+                                           include_aa_sequences=False, flank_length=0, output_file_path_external_gene_calls=None,
+                                           simple_headers=False, list_defline_variables=False, defline_format='{gene_caller_id}',
+                                           report_aa_sequences=False, wrap=120, rna_alphabet=False):
+        """Get DNA/AA sequences for a list of gene caller IDs."""
+        ##################################################################################################
+        #
+        # DEFLIINE FORMATTING REPORTING RELATED PRE-CHECKS
+        #
+        ##################################################################################################
+        # available options to determine deflines through user-provided f-strings. the dictionary is
+        # populated below, and if you make any changes here, please don't forget to update it there too:
+        defline_data_dict = {'gene_caller_id': None,
+                             'contig_name': None,
+                             'start': None,
+                             'stop': None,
+                             'direction': None,
+                             'length': None,
+                             'contigs_db_project_name': None}
 
-        # bunch of sanity checks below
+        # if the user needs to see the list, show the list and quit
+        if list_defline_variables:
+            self.run.warning("Here are the variables you can use to provide a user-defined defline template: ")
+            for key in defline_data_dict.keys():
+                self.run.info_single("{%s}" % key)
+            self.run.info_single("Remember, by default, anvi'o will only use '{gene_caller_id}' to format the deflines of "
+                                 "FASTA files it produces.", level=0, nl_before=1, nl_after=1, mc='red')
+
+            sys.exit()
+
+        ##################################################################################################
+        #
+        # BUNCH OF SANITY CHECKS BEFORE WE GET INTO BUSINESS
+        #
+        ##################################################################################################
+
         if not isinstance(gene_caller_ids_list, list):
             raise ConfigError("Gene caller's ids must be of type 'list'")
 
@@ -1103,6 +1589,20 @@ class ContigsSuperclass(object):
             raise ConfigError("If you are asking anvi'o to create an external gene calls file for your gene sequences, you can't also "
                               "also ask FASTA file headers for gene sequences to be not simple. External gene calls file and the FASTA "
                               "file must match, and anvi'o will have to take care of it without your supervision.")
+
+        # if we came all the way down here without a defline format, let's set one up:
+        if not defline_format:
+            defline_format = "{gene_caller_id}"
+
+        # we will also check if the `defline_format` is composed of variables that are defined in
+        # the  `defline_data_dict` which is filled later
+        utils.get_f_string_evaluated_by_dict(defline_format, defline_data_dict)
+
+        ##################################################################################################
+        #
+        # BUSINESS TIME
+        #
+        ##################################################################################################
 
         # finally getting our sequences initialized. please NOTE that we do it only if there are no
         # contig sequences available OR if the gene caller ids of interest is not represented among
@@ -1193,6 +1693,17 @@ class ContigsSuperclass(object):
                 else:
                     gene_call['aa_sequence'] = None
 
+            # let's populate the dictionary that holds all the information that could be used to report
+            # gene FASTA files. if you change anything in this dictionary, please don't forget to
+            # update the list of variables where it is first defined in this function.
+            defline_data_dict = {'gene_caller_id': gene_callers_id,
+                                 'contig_name': gene_call['contig'],
+                                 'start': gene_call['start'],
+                                 'stop': gene_call['stop'],
+                                 'direction': gene_call['direction'],
+                                 'length': gene_call['length'],
+                                 'contigs_db_project_name': self.a_meta['project_name_str']}
+
             if output_file_path_external_gene_calls:
                 # if the user is asking for an external gene calls file, the FASTA file for sequences
                 # should not start with digits and we also need to set the contig name in sequences
@@ -1204,10 +1715,9 @@ class ContigsSuperclass(object):
                     gene_call['start'] = 0
                     gene_call['stop'] = gene_call['length']
             else:
-                if simple_headers:
-                    gene_call['header'] = '%d' % (gene_callers_id)
-                else:
-                    gene_call['header'] = '%d ' % (gene_callers_id) + ';'.join(['%s:%s' % (k, str(gene_call[k])) for k in ['contig', 'start', 'stop', 'direction', 'rev_compd', 'length']])
+                gene_call['header'] = utils.get_f_string_evaluated_by_dict(defline_format, defline_data_dict)
+                if not simple_headers:
+                    gene_call['header'] += ' ' + ';'.join(['%s:%s' % (k, str(gene_call[k])) for k in ['contig', 'start', 'stop', 'direction', 'rev_compd', 'length']])
 
             # adding the updated gene call to our sequences dict.
             sequences_dict[gene_callers_id] = gene_call
@@ -1274,6 +1784,7 @@ class ContigsSuperclass(object):
 
 
     def gen_GFF3_file_of_sequences_for_gene_caller_ids(self, gene_caller_ids_list=[], output_file_path=None, wrap=120, simple_headers=False, rna_alphabet=False, gene_annotation_source=None):
+        """Generate a GFF3 file for the genes with the given gene caller IDs."""
         gene_caller_ids_list, sequences_dict = self.get_sequences_for_gene_callers_ids(gene_caller_ids_list)
 
         name_template = '' if simple_headers else ';Name={contig} {start} {stop} {direction} {rev_compd} {length}'
@@ -1289,7 +1800,7 @@ class ContigsSuperclass(object):
                              f"the parameter `--annotation-source`: {', '.join(self.a_meta['gene_function_sources'])}",
                              header="THE MORE YOU KNOW 🌈", lc='yellow')
 
-        gene_functions_found = False 
+        gene_functions_found = False
         if gene_annotation_source and self.a_meta['gene_function_sources']:
             if gene_annotation_source in self.a_meta['gene_function_sources']:
                 self.init_functions(requested_sources=[gene_annotation_source])
@@ -1319,9 +1830,26 @@ class ContigsSuperclass(object):
                 attributes = f"ID={entry_id}"
                 if gene_functions_found:
                     if gene_callers_id in self.gene_function_calls_dict:
-                        accession, function, evalue = self.gene_function_calls_dict[gene_callers_id][gene_annotation_source]
-                        accession, function = accession.split('!!!')[0], function.split('!!!')[0]
-                        attributes += f";Name={accession};db_xref={gene_annotation_source}:{accession};product={function}"
+                        accession_str, function_str, evalue = self.gene_function_calls_dict[gene_callers_id][gene_annotation_source]
+                        accessions = accession_str.split('!!!')
+                        functions = function_str.split('!!!')
+
+                        # Clean functions for GFF3 compliance
+                        cleaned_functions = []
+                        for function in functions:
+                            # now we have the function text, but it may contain characters that are offensive to the GFF3
+                            # specifications, so we will simply replace them with space character. for more information
+                            # please see https://github.com/merenlab/anvio/issues/2070
+                            for character in [':', ';', ',', '&', '\t']:
+                                function = function.replace(character, ' ')
+                            cleaned_functions.append(function)
+
+                        # Build attribute fields
+                        name_field = ",".join(accessions) # Not strictly correct for gff3 as only meant to have 1 entry for Name
+                        dbxref_field = f"{gene_annotation_source}:" + ",".join(accessions)
+                        product_field = ",".join(cleaned_functions)
+
+                        attributes += f";Name={name_field};db_xref={dbxref_field};product={product_field}"
 
                 output.write(f"{entry['contig']}\t.\t{seq_type}\t{entry['start'] + 1}\t{entry['stop']}\t.\t{strand}\t.\t{attributes}")
                 output.write(name_template.format(entry))
@@ -1332,29 +1860,38 @@ class ContigsSuperclass(object):
 
 
     def gen_TAB_delimited_file_for_split_taxonomies(self, output_file_path):
+        """Generate a tab-delimited file containing taxonomic assignments for each split."""
         filesnpaths.is_output_file_writable(output_file_path)
 
         if not self.a_meta['gene_level_taxonomy_source']:
             raise ConfigError("There is no taxonomy source for genes in the contigs database :/")
 
-        if not len(self.splits_taxonomy_dict):
-            self.init_splits_taxonomy()
+        self.progress.new('Initializing splits taxonomy')
+        self.progress.update('...')
 
-        if not len(self.splits_taxonomy_dict):
-            raise ConfigError("The splits taxonomy is empty. There is nothing to report. Could it be "
-                               "possible the taxonomy caller you used did not assign any taxonomy to "
-                               "anything?")
-
-        self.run.info("Taxonomy", "Annotations for %d of %d total splits are recovered" % (len(self.splits_taxonomy_dict), len(self.splits_basic_info)))
+        contigs_db = ContigsDatabase(self.contigs_db_path)
+        splits_taxonomy_table = contigs_db.db.smart_get(t.splits_taxonomy_table_name, 'split', self.split_names_of_interest, string_the_key=True, error_if_no_data=False, progress=self.progress)
+        taxon_names_table = contigs_db.db.get_table_as_dict(t.taxon_names_table_name)
 
         output = open(output_file_path, 'w')
+        column_list = ['split_name'] + [k for k in taxon_names_table[list(taxon_names_table.keys())[0]].keys()]
+        header = "\t".join(column_list)
+        output.write(f"{header}\n")
+
         for split_name in self.splits_basic_info:
-            if split_name in self.splits_taxonomy_dict:
-                output.write('{0}\t{1}\n'.format(split_name, self.splits_taxonomy_dict[split_name]))
-            else:
-                output.write('{0}\t\n'.format(split_name))
+            if split_name in splits_taxonomy_table:
+                taxon_id = splits_taxonomy_table[split_name]['taxon_id']
+                if taxon_id:
+                    self.splits_taxonomy_dict[split_name] = taxon_names_table[taxon_id]
+                    taxonomy_string = "\t".join(str(x) for x in self.splits_taxonomy_dict[split_name].values())
+                    output.write(f"{split_name}\t{taxonomy_string}\n")
+                else:
+                    output.write(f"{split_name}\t\n")
         output.close()
 
+        contigs_db.disconnect()
+        self.progress.end()
+        self.run.info("Taxonomy", "Annotations for %d of %d total splits are recovered" % (len(splits_taxonomy_table), len(self.splits_basic_info)))
         self.run.info("Output", output_file_path)
 
 
@@ -1372,6 +1909,9 @@ class PanSuperclass(object):
         self.skip_init_functions = A('skip_init_functions')
         self.just_do_it = A('just_do_it')
         self.include_gc_identity_as_function = A('include_gc_identity_as_function')
+        # these attributes involve determination of gene cluster function summaries
+        self.discard_ties = A('discard_ties')
+        self.consensus_threshold = A('consensus_threshold')
 
         self.genome_names = []
         self.gene_clusters = {}
@@ -1381,7 +1921,7 @@ class PanSuperclass(object):
         self.gene_clusters_gene_alignments = {}
         self.gene_clusters_gene_alignments_available = False
         # these two are initialized by self.init_gene_clusters_functions():
-        self.gene_clusters_function_sources = []
+        self.gene_clusters_function_sources = set([])
         self.gene_clusters_functions_dict = {}
         # this one below is initialized by self.init_gene_cluster_functions_summary():
         self.gene_clusters_functions_summary_dict = {}
@@ -1390,16 +1930,22 @@ class PanSuperclass(object):
         self.views = {}
         self.collection_profile = {}
 
-        # the following two are initialized via `init_items_additional_data()` and use information
+        # the following are initialized via `init_items_additional_data()` and use information
         # stored in item additional data tables in the pan database
         self.items_additional_data_dict = None
         self.items_additional_data_keys = None
+        self.items_additional_data_groups = {}
 
-        # let's figure out whether this pan database has gene cluster homogeneity data available
-        k = TableForItemAdditionalData(self.args).get_available_data_keys()
-        self.functional_homogeneity_info_is_available = 'functional_homogeneity_index' in k
-        self.geometric_homogeneity_info_is_available = 'geometric_homogeneity_index' in k
-        self.combined_homogeneity_info_is_available = 'combined_homogeneity_index' in k
+        # let's figure out whether this pan database has gene cluster homogeneity data available.
+        # we check across all groups since homogeneity data may be in 'homogeneity' (new dbs) or 'default' (old dbs)
+        items_table = TableForItemAdditionalData(self.args)
+        all_keys = set()
+        for group_name in items_table.get_group_names():
+            items_table.target_data_group = group_name
+            all_keys.update(items_table.get_available_data_keys())
+        self.functional_homogeneity_info_is_available = 'functional_homogeneity_index' in all_keys
+        self.geometric_homogeneity_info_is_available = 'geometric_homogeneity_index' in all_keys
+        self.combined_homogeneity_info_is_available = 'combined_homogeneity_index' in all_keys
 
         self.num_gene_clusters = None
         self.num_genes_in_gene_clusters = None
@@ -1437,7 +1983,7 @@ class PanSuperclass(object):
         if not self.gene_cluster_names:
             raise ConfigError("You seem to have no gene clusters in this pan database :/ This is weird,\
                                sad, and curious at the same time. Probably you will have to go back to\
-                               previous outputs of your worklow to make sure everything worked out properly.")
+                               previous outputs of your workflow to make sure everything worked out properly.")
 
         pan_db.disconnect()
 
@@ -1460,13 +2006,13 @@ class PanSuperclass(object):
 
         F = lambda x: '[YES]' if x else '[NO]'
         self.run.info('Pan DB', 'Initialized: %s (v. %s)' % (self.pan_db_path, anvio.__pan__version__))
-        self.run.info('Gene cluster homogeneity estimates', 'Functional: %s; Geometric: %s; Combined: %s' % \
+        self.run.info('Gene cluster homogeneity estimates', 'Functional: %s; Geometric: %s; Combined: %s' %
                          (F(self.functional_homogeneity_info_is_available), F(self.geometric_homogeneity_info_is_available),
                           F(self.combined_homogeneity_info_is_available)),
                       mc="cyan")
 
 
-    def get_sequences_for_gene_clusters(self, gene_clusters_dict=None, gene_cluster_names=set([]), skip_alignments=False, report_DNA_sequences=False):
+    def get_sequences_for_gene_clusters(self, gene_clusters_dict=None, gene_cluster_names=set([]), skip_alignments=False, report_DNA_sequences=False, no_sequence_GCs_are_OK=False):
         """Returns a dictionary of sequences (aligned or not) in a given gene cluster:
 
         {
@@ -1531,7 +2077,7 @@ class PanSuperclass(object):
 
         if not self.genomes_storage_is_available:
             raise ConfigError("The pan anvi'o super class for is upset. You are attempting to get AA sequences for %s,\
-                               but there is not genomes storage is available to get it." \
+                               but there is not genomes storage is available to get it."
                                     % 'a gene cluster' if len(gene_cluster_names) > 1 else '%d gene_clusters' % len(gene_cluster_names))
 
         if gene_clusters_dict is None:
@@ -1540,10 +2086,18 @@ class PanSuperclass(object):
             gene_clusters_dict = self.gene_clusters
 
         missing_gene_cluster_names = [p for p in gene_cluster_names if p not in gene_clusters_dict]
-        if len(missing_gene_cluster_names[0:5]):
-            raise ConfigError("get_sequences_for_gene_clusters: %d of %d gene clusters are missing in your data. Not good :/ "
-                              "Here are some of the missing ones; %s" \
-                                        % (len(missing_gene_cluster_names), len(gene_cluster_names), ', '.join(missing_gene_cluster_names[0:5])))
+        if len(missing_gene_cluster_names):
+            example_names=', '.join(missing_gene_cluster_names[0:5])
+            if no_sequence_GCs_are_OK:
+                self.run.warning(f"There were {len(missing_gene_cluster_names)} gene clusters for which anvi'o did not have any "
+                                 f"sequences. Since it seems it is OK to have gene clusters with no sequences for this part of "
+                                 f"the code, anvi'o will let this one slip. This situation may arise if you are working with "
+                                 f"pan-graph-db files, which may include tRNA and rRNAs as nodes, for which there are indeed no "
+                                 f"amino acid sequences. Here are a few examples of such clusters: {example_names}")
+            else:
+                raise ConfigError(f"get_sequences_for_gene_clusters: {len(missing_gene_cluster_names)} of {len(gene_cluster_names)} "
+                                  f"gene clusters are missing in your data. Not good :/ Here are some of the missing ones: "
+                                  f"{example_names}.")
 
         self.progress.new('Accessing gene cluster sequences', progress_total_items=len(gene_cluster_names))
 
@@ -1551,9 +2105,27 @@ class PanSuperclass(object):
             self.progress.increment()
             self.progress.update("processing '%s' ..." % gene_cluster_name )
             sequences[gene_cluster_name] = {}
+
+            # the following line can only happen if there are gene clusters without sequences
+            # which may happen in pan-graph workflows which include tRNA and rRNAs as bona fide
+            # gene clusters and the programmer called this funtion with no_sequence_GCs_are_OK=True
+            # meren would like to note that returning a dictionary from here that is lacking entries
+            # for some of the gene calls may cause downstream issues, but they must be handled there
+            # and not here. The reason for that is that we CAN'T update the 'sequences' dict below
+            # with blank sequences since the gene_callers_ids for these entries are not available
+            # to us here.
+            if gene_cluster_name in missing_gene_cluster_names:
+                continue
+
             for genome_name in gene_clusters_dict[gene_cluster_name]:
                 sequences[gene_cluster_name][genome_name] = {}
+                # non-coding gene calls (tRNA/rRNA) live in the pan-graph but
+                # have no entry in genomes-storage; skip them so the rest of
+                # the cluster still returns a usable dict.
+                known_gids = self.genomes_storage.gene_info.get(genome_name, {}) if no_sequence_GCs_are_OK else None
                 for gene_callers_id in gene_clusters_dict[gene_cluster_name][genome_name]:
+                    if known_gids is not None and gene_callers_id not in known_gids:
+                        continue
                     sequence = self.genomes_storage.get_gene_sequence(genome_name, gene_callers_id, report_DNA_sequences=report_DNA_sequences)
 
                     if not skip_alignments and self.gene_clusters_gene_alignments_available:
@@ -1565,6 +2137,152 @@ class PanSuperclass(object):
         self.progress.end()
 
         return sequences
+
+
+    def get_gene_cluster_representative_sequences(self, gene_clusters_dict=None, gene_cluster_names=set([])):
+        """Return a single representative amino acid sequence per gene cluster.
+
+        For each gene cluster this recovers the aligned amino acid sequences of its member genes and
+        hands them to `utils.get_representative_sequence_from_gene_cluster` to pick a medoid-like
+        representative. The selection logic lives in that shared utils function so that anvi'o's
+        structural-pangenome build path can reuse it and pick representatives identically.
+
+        You can call this function either with a `gene_clusters_dict`, or with a `gene_cluster_names`
+        set (see `get_sequences_for_gene_clusters` for the reasoning behind this design).
+
+        Returns
+        =======
+        representative_sequences : dict
+            A dictionary of the form
+            `{gene_cluster_name: {'align_sequence': <aligned AA sequence with gaps>, 'genome_name': <str>, 'gene_callers_id': <int>}}`,
+            where 'genome_name' and 'gene_callers_id' identify the source gene the representative was
+            picked from. Strip the gap characters from 'align_sequence' if you want the raw amino acid sequence.
+        """
+
+        if gene_clusters_dict and gene_cluster_names:
+            raise ConfigError("get_gene_cluster_representative_sequences is speaking: You can call this function either "
+                              "with a `gene_clusters_dict`, or with a `gene_cluster_names` set, but not both.")
+
+        if not self.genomes_storage_is_available:
+            raise ConfigError("You are asking anvi'o for gene cluster representative sequences, but there is no genomes "
+                              "storage available to recover the amino acid sequences from :/")
+
+        if not self.gene_clusters_gene_alignments_available:
+            raise ConfigError("Anvi'o can't pick representative sequences for your gene clusters because the gene "
+                              "alignments were not computed for this pangenome (it was most likely created with the "
+                              "flag `--skip-alignments`). The representative-picking strategy relies on the aligned "
+                              "sequences to find the one that best represents each gene cluster, so there is nothing "
+                              "anvi'o can do here without them. Sorry :/")
+
+        if gene_clusters_dict is None:
+            if not self.gene_clusters_initialized:
+                self.init_gene_clusters()
+            gene_clusters_dict = self.gene_clusters
+
+        if not gene_cluster_names:
+            gene_cluster_names = set(list(gene_clusters_dict.keys()))
+
+        representative_sequences = {}
+
+        self.progress.new('Picking gene cluster representatives', progress_total_items=len(gene_cluster_names))
+        # sort so the returned dict order (and thus any FASTA written from it) is deterministic across
+        # processes; gene_cluster_names is a set, whose iteration order varies run-to-run
+        for gene_cluster_name in sorted(gene_cluster_names):
+            self.progress.increment()
+            self.progress.update("processing '%s' ..." % gene_cluster_name)
+
+            sequence_entries = []
+            for genome_name in gene_clusters_dict[gene_cluster_name]:
+                for gene_callers_id in gene_clusters_dict[gene_cluster_name][genome_name]:
+                    aa_sequence = self.genomes_storage.get_gene_sequence(genome_name, gene_callers_id)
+                    alignment_summary = self.gene_clusters_gene_alignments[genome_name][gene_callers_id]
+                    sequence = utils.restore_alignment(aa_sequence, alignment_summary)
+                    is_partial = self.genomes_storage.is_partial_gene_call(genome_name, gene_callers_id)
+
+                    sequence_entries.append({
+                        'align_sequence': sequence,
+                        'length': len(aa_sequence),
+                        'gap_count': sequence.count('-'),
+                        'is_partial': bool(is_partial),
+                        'genome_name': genome_name,
+                        'gene_callers_id': gene_callers_id
+                    })
+
+            representative_entry = utils.get_representative_sequence_from_gene_cluster(sequence_entries)
+            representative_sequences[gene_cluster_name] = {
+                'align_sequence': representative_entry['align_sequence'],
+                'genome_name': representative_entry['genome_name'],
+                'gene_callers_id': representative_entry['gene_callers_id']
+            }
+
+        self.progress.end()
+
+        return representative_sequences
+
+
+    def write_gene_cluster_representative_sequences_to_file(self, gene_clusters_dict=None, gene_cluster_names=set([]), output_file_path=None):
+        """Write one representative amino acid sequence per gene cluster to a FASTA file.
+
+        The FASTA deflines are the gene cluster names, and the sequences are reported WITHOUT gap
+        characters.
+        """
+
+        if output_file_path:
+            filesnpaths.is_output_file_writable(output_file_path)
+
+        representative_sequences = self.get_gene_cluster_representative_sequences(gene_clusters_dict=gene_clusters_dict,
+                                                                                 gene_cluster_names=gene_cluster_names)
+
+        output_file = open(output_file_path, 'w')
+        for gene_cluster_name in representative_sequences:
+            sequence = representative_sequences[gene_cluster_name]['align_sequence'].replace('-', '')
+            output_file.write('>%s\n%s\n' % (gene_cluster_name, sequence))
+        output_file.close()
+
+        if len(representative_sequences) == 1:
+            self.run.info('Gene cluster name', list(representative_sequences.keys())[0])
+        self.run.info('Sequence type', 'Amino acid (gene cluster representatives)')
+        self.run.info('Num representative sequences reported', len(representative_sequences))
+        self.run.info('Output FASTA file', output_file_path, mc='green', nl_after=1)
+
+
+    def compute_AAI_for_gene_cluster(self, gene_cluster):
+        """Simple AAI calculator for sequences in a gene cluster"""
+
+        def calculate_sequence_identity(s1, s2):
+            matches = sum(r1 == r2 for r1, r2 in zip(s1, s2))
+            identity = matches / len(s1)
+            return identity
+
+        # turn the sequences dict into a more useful format for this
+        # step
+        d = {}
+        for gene_cluster_name in gene_cluster:
+            for genome_name in gene_cluster[gene_cluster_name]:
+                for gene_call in gene_cluster[gene_cluster_name][genome_name]:
+                    d[f"{genome_name}_{gene_call}"] = gene_cluster[gene_cluster_name][genome_name][gene_call]
+
+        # if there is only one sequence, then there is nothing to do here.
+        if len(d) == 1:
+            return (0.0, 0.0, 0.0)
+
+        # get all pairs of sequences
+        pairs_of_sequences = list(itertools.combinations(d.keys(), 2))
+
+        # FIXME: we need a smart strategy here to deal with gaps, but meren is old and it is 11pm.
+
+        # calculate pairwise identities
+        identities = []
+        for s1, s2 in pairs_of_sequences:
+            identity = calculate_sequence_identity(d[s1], d[s2])
+            identities.append(identity)
+
+        # calculate AAI values
+        AAI_min = min(identities)
+        AAI_max = max(identities)
+        AAI_avg = numpy.mean(identities)
+
+        return (AAI_min, AAI_max, AAI_avg)
 
 
     def compute_homogeneity_indices_for_gene_clusters(self, gene_cluster_names=set([]), gene_clusters_failed_to_align=set([]), num_threads=1):
@@ -1583,6 +2301,8 @@ class PanSuperclass(object):
 
         homogeneity_calculator = homogeneityindex.HomogeneityCalculator(quick_homogeneity=self.args.quick_homogeneity)
 
+        AAI_calculator = self.compute_AAI_for_gene_cluster
+
         self.progress.new('Computing gene cluster homogeneity indices', progress_total_items=len(gene_cluster_names))
         self.progress.update('Initializing %d threads...' % num_threads)
 
@@ -1596,7 +2316,7 @@ class PanSuperclass(object):
         workers = []
         for i in range(num_threads):
             worker = multiprocessing.Process(target=PanSuperclass.homogeneity_worker,
-                                             args=(input_queue, output_queue, sequences, gene_clusters_failed_to_align, homogeneity_calculator, self.run))
+                                             args=(input_queue, output_queue, sequences, gene_clusters_failed_to_align, homogeneity_calculator, AAI_calculator, self.run))
             workers.append(worker)
             worker.start()
 
@@ -1608,7 +2328,10 @@ class PanSuperclass(object):
                 if homogeneity_dict:
                     results_dict[homogeneity_dict['gene cluster']] = {'functional_homogeneity_index': homogeneity_dict['functional'],
                                                                       'geometric_homogeneity_index': homogeneity_dict['geometric'],
-                                                                      'combined_homogeneity_index': homogeneity_dict['combined']}
+                                                                      'combined_homogeneity_index': homogeneity_dict['combined'],
+                                                                      'AAI_min': homogeneity_dict['AAI_min'],
+                                                                      'AAI_max': homogeneity_dict['AAI_max'],
+                                                                      'AAI_avg': homogeneity_dict['AAI_avg']}
 
                 received_gene_clusters += 1
                 self.progress.increment(increment_to=received_gene_clusters)
@@ -1626,7 +2349,7 @@ class PanSuperclass(object):
 
 
     @staticmethod
-    def homogeneity_worker(input_queue, output_queue, gene_clusters_dict, gene_clusters_failed_to_align, homogeneity_calculator, run):
+    def homogeneity_worker(input_queue, output_queue, gene_clusters_dict, gene_clusters_failed_to_align, homogeneity_calculator, AAI_calculator, run):
         r = terminal.Run()
         r.verbose = False
 
@@ -1641,12 +2364,14 @@ class PanSuperclass(object):
 
             try:
                 funct_index, geo_index, combined_index = homogeneity_calculator.get_homogeneity_dicts(gene_cluster)
-
                 indices_dict['functional'] = funct_index[gene_cluster_name]
                 indices_dict['geometric'] = geo_index[gene_cluster_name]
                 indices_dict['combined'] = combined_index[gene_cluster_name]
+
+                indices_dict['AAI_min'], indices_dict['AAI_max'], indices_dict['AAI_avg'] = AAI_calculator(gene_cluster)
+
             except:
-                if gene_cluster_name not in gene_clusters_failed_to_align:
+                if gene_cluster_name not in str(gene_clusters_failed_to_align):
                     progress.reset()
                     run.warning(f"Homogeneity indices computation for gene cluster '{gene_cluster_name}' failed. This can happen due to one of "
                                 f"three reasons: (1) this gene cluster is named incorrectly, does not exist in the database, or is formatted "
@@ -1659,11 +2384,14 @@ class PanSuperclass(object):
                 indices_dict['functional'] = -1
                 indices_dict['geometric'] = -1
                 indices_dict['combined'] = -1
+                indices_dict['AAI_min'] = -1
+                indices_dict['AAI_max'] = -1
+                indices_dict['AAI_avg'] = -1
 
             output_queue.put(indices_dict)
 
 
-    def write_sequences_in_gene_clusters_to_file(self, gene_clusters_dict=None, gene_cluster_names=set([]), \
+    def write_sequences_in_gene_clusters_to_file(self, gene_clusters_dict=None, gene_cluster_names=set([]),
                                                   skip_alignments=False, output_file_path=None, report_DNA_sequences=False):
         if output_file_path:
             filesnpaths.is_output_file_writable(output_file_path)
@@ -1698,8 +2426,8 @@ class PanSuperclass(object):
         self.run.info('Output FASTA file', output_file_path, mc='green', nl_after=1)
 
 
-    def write_sequences_in_gene_clusters_for_phylogenomics(self, gene_clusters_dict=None, skip_alignments=False, \
-                                                output_file_path=None, report_DNA_sequences=False, align_with=None, \
+    def write_sequences_in_gene_clusters_for_phylogenomics(self, gene_clusters_dict=None, skip_alignments=False,
+                                                output_file_path=None, report_DNA_sequences=False, align_with=None,
                                                 separator=None, partition_file_path=None):
         if output_file_path:
             filesnpaths.is_output_file_writable(output_file_path)
@@ -1767,7 +2495,7 @@ class PanSuperclass(object):
 
                 progress.update("Processing '" + gene_cluster_name + "'")
 
-                aligned_sequences = aligner(run=silent_run).run_stdin(sequences_list=sequences_to_align)
+                aligned_sequences = aligner(run=silent_run).run_default(sequences_list=sequences_to_align)
 
                 for genome_name in aligned_sequences:
                     gene_caller_id = get_first_key(sequences_dict[gene_cluster_name][genome_name])
@@ -1812,12 +2540,114 @@ class PanSuperclass(object):
         self.run.info('Output file for phylogenomics', output_file_path, mc='green')
 
 
-    def get_gene_cluster_function_summary(self, gene_cluster_id, functional_annotation_source):
-        """Returns the most frequently occurring functional annotation across genes in a gene cluster
+    def get_metabolism_estimates_for_a_list_of_gene_clusters(self, gene_clusters_of_interest, output_file_prefix=None):
+        """Give this function a bunch of genes, and get back metabolic insights
+
+        Parameters
+        ==========
+        gene_clusters_of_interest : list
+            One or more gene clusters
+        output_file_prefix : str
+            If None, the function will simply return supericts. If a string
+            is present, it will generate an output file with estimates
+
+        Returns
+        =======
+        kegg_metabolism_superdict, kofam_hits_superdict : (dict, dict)
+            A tuple of dicts generated by anvio.metabolism.etimate.KeggMetabolismEstimator
+        """
+
+        # we will need this class, and we import it here to avoid circular imports
+        # since dbops is such a popular hub
+        from anvio.metabolism.estimate import KeggMetabolismEstimator
+
+        # let's start by making sure we are not bullshitted by the programmer (or the user)
+        if not isinstance(gene_clusters_of_interest, list):
+            raise ConfigError("The `gene_clusters_of_interest` parameter must be of type `list`.")
+
+        if not len(gene_clusters_of_interest):
+            raise ConfigError("The `gene_clusters_of_interest` list should include at least one gene cluster (obviously).")
+
+        # time to start some reporting
+        self.run.warning(None, header="GETTING METABOLISM FOR A LIST OF GENE CLUSTERS", lc='cyan')
+        self.run.info("Total number of gene clusters received", len(gene_clusters_of_interest))
+
+        # we make sure the gene clusters have no redundancy
+        gene_clusters_of_interest = list(set(gene_clusters_of_interest))
+
+        self.run.info("Total number of unique gene clusters of interest", len(gene_clusters_of_interest))
+
+        # just to be on the safe side, we check here wehether gene clusetrs are initialized
+        if not self.gene_clusters_initialized:
+            self.init_gene_clusters()
+
+        self.run.info("Gene clusters are initialized", True)
+
+        # and all of the gene clusters of interest do indeed occur in this pan-db
+        missing_gene_clusters = [gc for gc in gene_clusters_of_interest if gc not in self.gene_cluster_names]
+        if len(missing_gene_clusters):
+            raise ConfigError(f"Some of the gene clusters in your list (i.e., {len(missing_gene_clusters)} of "
+                              f"{len(gene_clusters_of_interest)} total) do not seem to occur in your pan-db. Something "
+                              f"that should never happen, and anvi'o does not now know to address this :/")
+
+        # if functions have not been initialized for gene clusters, let's make sure they are now.
+        if not self.functions_initialized:
+            self.init_gene_clusters_functions()
+
+        self.run.info("Functions for gene clusters are initialized", True)
+
+        # next, we make sure that we have what it takes to actually do this
+        if 'KOfam' not in self.gene_clusters_function_sources:
+            raise ConfigError("For this function to work, the the pangenome must have KOfams as a function annotation "
+                              "source. But it does not seem to be the case for this one :/")
+
+        self.run.info("Pangenome has KOfam annotations", True)
+
+        # next, we make sure that the gene cluster function annotation summaries are
+        # presently available
+        if not len(self.gene_clusters_functions_summary_dict):
+            self.init_gene_clusters_functions_summary_dict(source_list=['KOfam'])
+
+        self.run.info("Gene cluster function summaries are available", True)
+
+        # now it is time to generate the dataframe of enzymes
+        enzymes_df = pd.DataFrame(columns=["gene_id", "enzyme_accession", "source"])
+        for gene_cluster_name in gene_clusters_of_interest:
+            if gene_cluster_name in self.gene_clusters_functions_summary_dict and 'KOfam' in self.gene_clusters_functions_summary_dict[gene_cluster_name]:
+                enzyme_accession = self.gene_clusters_functions_summary_dict[gene_cluster_name]['KOfam']['accession']
+                if enzyme_accession:
+                    enzymes_df.loc[len(enzymes_df)] = [gene_cluster_name, enzyme_accession, "KOfam"]
+
+        self.run.info("Number of gene clusters wiht KOfam annoations", f"{len(enzymes_df)} ({len(enzymes_df) * 100 / len(gene_clusters_of_interest):.2f}% of all)")
+
+        # get an instance of the metabolism estromator class and recover superdicts
+        args = argparse.Namespace(enzymes_of_interest_df=enzymes_df, output_file_prefix=output_file_prefix)
+        m = KeggMetabolismEstimator(args, run=terminal.Run(verbose=False))
+
+        skip_storing_data = False if output_file_prefix else True
+        metabolism_d, hits_d = m.estimate_metabolism(skip_storing_data=skip_storing_data,
+                                                     return_superdicts=True,
+                                                     prune_superdicts=True)
+
+        metabolic_modules_present = [f"{m} ({metabolism_d['user_defined_enzymes'][m]['pathwise_percent_complete']:.2f}%)" for m in metabolism_d['user_defined_enzymes']]
+        self.run.info("Num entries in metabolism superdict", len(metabolic_modules_present) or 'Zero :(')
+
+        self.run.info("Metabolic modules present", ', '.join(metabolic_modules_present) or 'None :/')
+
+        return (metabolism_d, hits_d)
+
+
+    def get_gene_cluster_function_summary(self, gene_cluster_id, functional_annotation_source, discard_ties: bool = False, consensus_threshold: float = None):
+        """
+        Returns the most frequently occurring functional annotation across genes in a gene cluster
         for a given functional annotation source.
 
-        A single function and accession number is determined purely based on frequencies of occurrence.
-        If multiple functions have the same number of votes then one will be chosen arbitrarily.
+        A single function and accession number is determined purely based on frequencies of
+        occurrence. If multiple most frequent functions are tied, then, by default, one is chosen
+        arbitrarily.
+
+        A threshold can be set for the proportion of the genes that must contain the most frequent
+        annotation.
 
         Parameters
         ==========
@@ -1827,10 +2657,22 @@ class PanSuperclass(object):
         functional_annotation_source : str
             A known functional annotation source
 
+        discard_ties : bool
+            If multiple annotations are most frequent among genes in a cluster, then do not assign
+            an annotation to the cluster itself when this argument is True. By default, this
+            argument is False, so one of the most frequent annotations would be arbitrarily chosen.
+
+        consensus_threshold : float
+            Without this argument (default None), the annotation most frequent among genes in a
+            cluster is assigned to the cluster itself. With this argument (a value on [0, 1]), at
+            least this proportion of genes in the cluster must have the most frequent annotation for
+            the cluster to be annotated.
+
         Returns
         =======
         (most_common_accession, most_common_function) : tuple
-            The representative function and its accession id for `gene_cluster_id` and `functional_annotation_source`
+            The representative function and its accession id for `gene_cluster_id` and
+            `functional_annotation_source`
         """
 
         if not self.functions_initialized:
@@ -1841,16 +2683,34 @@ class PanSuperclass(object):
                               "cluster).")
 
         functions_counter = Counter({})
+        num_annotated_genes = 0
         for genome_name in self.gene_clusters_functions_dict[gene_cluster_id]:
             for gene_caller_id in self.gene_clusters_functions_dict[gene_cluster_id][genome_name]:
                 if functional_annotation_source in self.gene_clusters_functions_dict[gene_cluster_id][genome_name][gene_caller_id]:
                     annotation_blob = self.gene_clusters_functions_dict[gene_cluster_id][genome_name][gene_caller_id][functional_annotation_source]
                     functions_counter[annotation_blob] += 1
+                    num_annotated_genes += 1
 
         if not len(functions_counter):
             return (None, None)
 
-        most_common_accession, most_common_function = functions_counter.most_common()[0][0].split('|||')
+        functions_counter = functions_counter.most_common()
+
+        if consensus_threshold and functions_counter[0][1] / num_annotated_genes < consensus_threshold:
+            return (None, None)
+
+        max_freq = 0
+        candidates = []
+        for annotation_blob, freq in functions_counter:
+            if freq < max_freq:
+                break
+            max_freq = freq
+            candidates.append(annotation_blob)
+
+        if discard_ties and len(candidates) > 1:
+            return (None, None)
+
+        most_common_accession, most_common_function = functions_counter[0][0].split('|||')
 
         return (most_common_accession, most_common_function)
 
@@ -1879,7 +2739,7 @@ class PanSuperclass(object):
         self.progress.new(f'Summarizing "{functional_annotation_source}" for gene clusters')
         self.progress.update('Creating a dictionary')
         for gene_cluster in self.gene_clusters_functions_dict:
-            accession, function = self.get_gene_cluster_function_summary(gene_cluster, functional_annotation_source)
+            accession, function = self.get_gene_cluster_function_summary(gene_cluster, functional_annotation_source, discard_ties=self.discard_ties, consensus_threshold=self.consensus_threshold)
             gene_clusters_functions_summary_dict[gene_cluster] = {'gene_cluster_function': function, 'gene_cluster_function_accession': accession}
 
         self.progress.end()
@@ -1887,10 +2747,14 @@ class PanSuperclass(object):
         return gene_clusters_functions_summary_dict
 
 
-    def init_gene_clusters_functions_summary_dict(self):
+    def init_gene_clusters_functions_summary_dict(self, source_list = None, gene_clusters_of_interest = None):
         """ A function to initialize the `gene_clusters_functions_summary_dict` by calling
             the atomic function `get_gene_clusters_functions_summary_dict` for all the
-            functional annotaiton sources.
+            functional annotation sources.
+
+            You can restrict which sources to use and which gene clusters to initialize using the `source_list` and
+            `gene_clusters_of_interest` parameters, respectively. Use this ability with caution as it is possible that
+            downstream code may expect all sources and/or all gene clusters to be initialized.
         """
 
         if not self.functions_initialized:
@@ -1903,17 +2767,38 @@ class PanSuperclass(object):
                              "decide how to punish the unlucky.")
             return
 
-        self.progress.new('Generating a gene cluster functions summary dict', progress_total_items=len(self.gene_clusters_functions_dict))
+        gene_clusters_to_init = self.gene_clusters_functions_dict.keys()
+        if gene_clusters_of_interest:
+            gene_clusters_to_init = gene_clusters_of_interest
+
+            # make sure that all of the requested gene clusters exist
+            for cluster_id in gene_clusters_of_interest:
+                if cluster_id not in self.gene_clusters:
+                    raise ConfigError(f"Someone requested the function `init_gene_clusters_functions_summary_dict()` "
+                                      f"to work on a gene cluster called {cluster_id} but it does not exist in the "
+                                      f"pangenome. :/")
+
+        sources_to_summarize = self.gene_clusters_function_sources
+        if source_list:
+            sources_to_summarize = source_list
+
+            # make sure that all of the requested sources are in the pangenome
+            for s in source_list:
+                if s not in self.gene_clusters_function_sources:
+                    raise ConfigError(f"Someone requested the function `init_gene_clusters_functions_summary_dict()` "
+                                      f"to use the annotation source {s}, but that source is not found in the pangenome.")
+
+        self.progress.new('Generating a gene cluster functions summary dict', progress_total_items=len(gene_clusters_to_init))
         counter = 0
-        for gene_cluster_id in self.gene_clusters_functions_dict:
+        for gene_cluster_id in gene_clusters_to_init:
             if counter % 100 == 0:
                 self.progress.increment(increment_to=counter)
                 self.progress.update(f'{gene_cluster_id} ...')
 
             self.gene_clusters_functions_summary_dict[gene_cluster_id] = {}
 
-            for functional_annotation_source in self.gene_clusters_function_sources:
-                accession, function = self.get_gene_cluster_function_summary(gene_cluster_id, functional_annotation_source)
+            for functional_annotation_source in sources_to_summarize:
+                accession, function = self.get_gene_cluster_function_summary(gene_cluster_id, functional_annotation_source, discard_ties=self.discard_ties, consensus_threshold=self.consensus_threshold)
                 self.gene_clusters_functions_summary_dict[gene_cluster_id][functional_annotation_source] = {'function': function, 'accession': accession}
 
             counter += 1
@@ -1951,12 +2836,21 @@ class PanSuperclass(object):
             return
 
         # FIXME WE HAVE TO STORE AVAILABLE FUNCTIONS IN GENOMES STORAGE ATTRs!!!! THIS IS RIDICULOUS
-        self.gene_clusters_function_sources = set([])
+        # Non-coding gene calls (tRNAs, rRNAs) live in CONTIGS.db but have no
+        # amino-acid sequence and are therefore absent from genomes-storage.
+        # In the synteny pan-graph workflow these gids do appear in
+        # `self.gene_clusters[...]`, so skip any gid not in `gene_info` rather
+        # than crashing on the lookup. For the classic pan workflow every gid
+        # in `self.gene_clusters` has an AA sequence and the check is a no-op.
+        self.gene_clusters_function_sources.clear()
         for gene_cluster_id in self.gene_clusters:
             self.gene_clusters_functions_dict[gene_cluster_id] = {}
             for genome_name in self.genome_names:
                 self.gene_clusters_functions_dict[gene_cluster_id][genome_name] = {}
+                known_gids = self.genomes_storage.gene_info.get(genome_name, {})
                 for gene_callers_id in self.gene_clusters[gene_cluster_id][genome_name]:
+                    if gene_callers_id not in known_gids:
+                        continue
                     functions = self.genomes_storage.get_gene_functions(genome_name, gene_callers_id)
                     self.gene_clusters_functions_dict[gene_cluster_id][genome_name][gene_callers_id] = functions
 
@@ -1971,7 +2865,8 @@ class PanSuperclass(object):
                                  "https://github.com/merenlab/anvio/issues/1196", nl_after=1, mc='green')
             for gene_cluster_id in self.gene_clusters:
                 for genome_name in self.genome_names:
-                    for gene_callers_id in self.gene_clusters[gene_cluster_id][genome_name]:
+                    # only tag gids we actually stored functions for above
+                    for gene_callers_id in self.gene_clusters_functions_dict[gene_cluster_id][genome_name]:
                         self.gene_clusters_functions_dict[gene_cluster_id][genome_name][gene_callers_id]['IDENTITY'] = '%s|||%s' % (gene_cluster_id, gene_cluster_id)
             self.gene_clusters_function_sources.update(['IDENTITY'])
 
@@ -1984,7 +2879,7 @@ class PanSuperclass(object):
         """Recover additional data stored in the pan database."""
 
         items_additional_data = TableForItemAdditionalData(self.args)
-        self.items_additional_data_keys, self.items_additional_data_dict = items_additional_data.get()
+        self.items_additional_data_keys, self.items_additional_data_dict, self.items_additional_data_groups = items_additional_data.get_all_flattened()
 
         # In fact we are done here since we have our `items_additional_data_dict` all filled up with sweet data.
         # But if functions are initialized, we can also get a summary of gene clusters based on whether most
@@ -2020,6 +2915,9 @@ class PanSuperclass(object):
                     self.items_additional_data_dict[gene_cluster_id][annotation_source] = 'KNOWN'
 
             self.items_additional_data_keys.append(annotation_source)
+            if 'functional_annotation' not in self.items_additional_data_groups:
+                self.items_additional_data_groups['functional_annotation'] = []
+            self.items_additional_data_groups['functional_annotation'].append(annotation_source)
 
         self.progress.end()
 
@@ -2163,7 +3061,7 @@ class PanSuperclass(object):
                 max_combined_homogeneity_index = 1
 
         if min_num_genomes_gene_cluster_occurs < 0 or max_num_genomes_gene_cluster_occurs < 0:
-            raise ConfigError("When you ask for a negative value for the the minimum or maximum number of genomes a gene cluster is expected "
+            raise ConfigError("When you ask for a negative value for the minimum or maximum number of genomes a gene cluster is expected "
                               "to be found, you are pushing the boundaries of physics instead of biology. Let's focus on one field of science "
                               "at a time :(")
 
@@ -2216,10 +3114,15 @@ class PanSuperclass(object):
                               "that is not what you're doing." % (len(all_genomes), min_num_genomes_gene_cluster_occurs))
 
         gene_cluster_occurrences_accross_genomes, num_genes_contributed_per_genome = self.get_basic_gene_clusters_stats(gene_clusters_dict)
-        if self.functional_homogeneity_info_is_available and self.geometric_homogeneity_info_is_available and not self.combined_homogeneity_info_is_available:
-            homogeneity_keys, homogeneity_dict = TableForItemAdditionalData(self.args).get(['functional_homogeneity_index', 'geometric_homogeneity_index'])
-        elif self.functional_homogeneity_info_is_available and self.geometric_homogeneity_info_is_available and self.combined_homogeneity_info_is_available:
-            homogeneity_keys, homogeneity_dict = TableForItemAdditionalData(self.args).get(['functional_homogeneity_index', 'geometric_homogeneity_index', 'combined_homogeneity_index'])
+        if self.functional_homogeneity_info_is_available and self.geometric_homogeneity_info_is_available:
+            # determine which group contains homogeneity data ('homogeneity' in new dbs, 'default' in old ones)
+            available_groups = TableForItemAdditionalData(self.args).get_group_names()
+            target_group = 'homogeneity' if 'homogeneity' in available_groups else 'default'
+            homogeneity_args = argparse.Namespace(**{**vars(self.args), 'target_data_group': target_group})
+            if self.combined_homogeneity_info_is_available:
+                homogeneity_keys, homogeneity_dict = TableForItemAdditionalData(homogeneity_args).get(['functional_homogeneity_index', 'geometric_homogeneity_index', 'combined_homogeneity_index'])
+            else:
+                homogeneity_keys, homogeneity_dict = TableForItemAdditionalData(homogeneity_args).get(['functional_homogeneity_index', 'geometric_homogeneity_index'])
 
 
         gene_clusters_to_remove = set([])
@@ -2274,7 +3177,7 @@ class PanSuperclass(object):
                                --max-geometric-homogeneity-index %(max_gh)f, --min-combined-homogeneity-index %(min_ch)f, and --max-combined-homogeneity-index %(max_ch)f. \
                                None of your %(all_gcs)d gene clusters in your %(all_gs)d genomes that were included this analysis matched to this combination \
                                (please note that number of genomes may be smaller than the actual number of genomes in the original pan genome \
-                               if other filters were applied to the gene clusters dictionary prior)." % \
+                               if other filters were applied to the gene clusters dictionary prior)." %
                                             {'min_oc': min_num_genomes_gene_cluster_occurs, 'max_oc': max_num_genomes_gene_cluster_occurs,
                                              'min_g': min_num_genes_from_each_genome, 'max_g': max_num_genes_from_each_genome,
                                              'min_fh': min_functional_homogeneity_index, 'max_fh': max_functional_homogeneity_index,
@@ -2347,7 +3250,7 @@ class PanSuperclass(object):
         if len(genomes_to_remove) == len(all_genomes):
             raise ConfigError("Bad news: using --max-num-gene-clusters-missing-from-genome paramter with '%d' removed all of your "
                               "%d genomes from the analysis. This means every genome you have in your pangenome misses at least %d "
-                              "of your %d gene clusters. Now you know :/" \
+                              "of your %d gene clusters. Now you know :/"
                                     % (max_num_gene_clusters_missing_from_genome,
                                        len(all_genomes),
                                        max_num_gene_clusters_missing_from_genome,
@@ -2398,7 +3301,7 @@ class PanSuperclass(object):
             gene_clusters_dict = copy.deepcopy(self.gene_clusters)
 
         if not isinstance(gene_clusters_dict, dict):
-            raise ConfigError("Houston, we have a problem. The gene clusters dict seems to be of type %s and not dict :/"\
+            raise ConfigError("Houston, we have a problem. The gene clusters dict seems to be of type %s and not dict :/"
                             % type(gene_clusters_dict))
 
         # let's see what the user wants.
@@ -2444,7 +3347,7 @@ class PanSuperclass(object):
                                                                       min_combined_homogeneity_index,
                                                                       max_combined_homogeneity_index)
 
-        # this is where we add the items in the resulting filtered dict into the items additonal data
+        # this is where we add the items in the resulting filtered dict into the items additional data
         # table:
         if add_into_items_additional_data_table:
             data_key = add_into_items_additional_data_table
@@ -2527,7 +3430,7 @@ class PanSuperclass(object):
         else:
             self.run.info_single("A short announcement for the curious: anvi'o found %d gene clusters in the database, attempted to "
                                  "initialize a gene clusters dictionary for %d of them as requested by the user or the programmer, and "
-                                 "managed to get back a gene clusters dictionary with %d items. We just hope all these make sense to you." \
+                                 "managed to get back a gene clusters dictionary with %d items. We just hope all these make sense to you."
                                 % (len(self.gene_cluster_names_in_db), len(gene_cluster_ids_to_focus), len(self.gene_clusters)), nl_after=1, nl_before=1)
 
         # gene cluster names were set when we first initialized the class, but if we are here, it means the user may have
@@ -2602,7 +3505,7 @@ class PanSuperclass(object):
 
         if not self.gene_clusters:
             raise ConfigError("init_collection_profile wants to initialize the collection profile for '%s', but the "
-                               "the gene clusters dict is kinda empty :/ Someone forgot to initialize something maybe?" \
+                               "the gene clusters dict is kinda empty :/ Someone forgot to initialize something maybe?"
                                         % collection_name)
 
         # get trimmed collection and bins_info dictionaries
@@ -2620,9 +3523,15 @@ class PanSuperclass(object):
         return collection, bins_info
 
 
-    def search_for_gene_functions(self, search_terms, requested_sources=None, verbose=False, full_report=False):
+    def search_for_gene_functions(self, search_terms, requested_sources=None, verbose=False, full_report=False, case_sensitive=False, exact_match=False):
         if not isinstance(search_terms, list):
             raise ConfigError("Search terms must be of type 'list'")
+
+        # FIXME: Even though the function header contaisn `case_sensitive` and `exact_match` variables,
+        #        the function below pays no attention to these variables. FURTHERMORE, this is a pretty
+        #        shitty way to handle function search operations -- there are two functions in this file
+        #        with the same name, with lots of redundant code. We need to consolidate them into a single
+        #        class that can deal with pan or contigs db files seamlessly :/
 
         search_terms = [s.strip() for s in search_terms]
 
@@ -2702,6 +3611,618 @@ class PanSuperclass(object):
                 self.run.info_single('%s' % (source), nl_after = 1 if source == gene_function_sources[-1] else 0)
 
 
+class PanGraphSuperclass(PanSuperclass):
+    def __init__(self, args, r=run, p=progress):
+        self.args = args
+        self.run = r
+        self.progress = p
+
+        self.run.width = 60
+
+        A = lambda x: args.__dict__[x] if x in args.__dict__ else None
+        self.pan_graph_db_path = A('pan_graph_db')
+        self.genomes_storage_path = A('genomes_storage')
+        self.skip_init_functions = A('skip_init_functions')
+        self.just_do_it = A('just_do_it')
+        self.include_gc_identity_as_function = A('include_gc_identity_as_function')
+        self.discard_ties = A('discard_ties')
+        self.consensus_threshold = A('consensus_threshold')
+
+        self.genome_names = []
+        self.synteny_gene_clusters = {}
+        self.synteny_gene_clusters_initialized = False
+        self.synteny_gene_cluster_names_in_db = set([])
+        self.synteny_gene_clusters_gene_alignments = {}
+        self.synteny_gene_clusters_gene_alignments_available = False
+        self.synteny_gene_clusters_function_sources = set([])
+        self.synteny_gene_clusters_functions_dict = {}
+        self.synteny_gene_clusters_functions_summary_dict = {}
+        self.gene_callers_id_to_synteny_gene_cluster = {}
+        self.item_orders = {}
+        self.views = {}
+        self.collection_profile = {}
+
+        self.synteny_gene_cluster_summary_info = {}
+
+        args = argparse.Namespace(pan_or_profile_db=self.pan_graph_db_path, target_data_table="items")
+        items_additional_data = TableForItemAdditionalData(args)
+        self.items_additional_data_keys, self.items_additional_data_dict = items_additional_data.get()
+
+        self.num_synteny_gene_clusters = None
+        self.num_genes_in_synteny_gene_clusters = None
+
+        self.genomes_storage_is_available = False
+        self.genomes_storage_has_functions = False
+        self.functions_initialized = False
+
+        self.gene_cluster_grouping_threshold = -1
+        self.groupcompress = 1
+        self.max_edge_length_filter = -1
+
+        if not self.pan_graph_db_path:
+            self.run.warning('PanGraphSuperclass class called with args without a pan-graph-db variable! Returning prematurely.')
+            return
+
+        filesnpaths.is_file_exists(self.pan_graph_db_path)
+
+        self.progress.new('Initializing the pan database superclass')
+
+        self.progress.update('Creating an instance of the pan database')
+        pan_graph_db = PanGraphDatabase(self.pan_graph_db_path, run=self.run, progress=self.progress)
+
+        self.progress.update('Setting profile self data dict')
+        self.p_meta = pan_graph_db.meta
+
+        self.p_meta['creation_date'] = utils.get_time_to_date(self.p_meta['creation_date']) if 'creation_date' in self.p_meta else 'unknown'
+        self.p_meta['genome_names'] = self.p_meta['genome_names'].split(',')
+        self.p_meta['gene_function_sources'] = self.p_meta['gene_function_sources'].split(',')
+        if 'description' not in self.p_meta or self.p_meta['description'] is None:
+            self.p_meta['description'] = ''
+
+        self.gene_function_sources = self.p_meta['gene_function_sources']
+        self.genome_names = self.p_meta['genome_names']
+        self.synteny_gene_cluster_names = set(pan_graph_db.db.get_single_column_from_table(t.pan_graph_nodes_table_name, 'node_id'))
+
+        self.p_meta['num_genomes'] = len(self.genome_names)
+        self.p_meta['layers'] = self.items_additional_data_keys
+        self.p_meta['newick'] = ''
+        self.p_meta['order'] = ''
+
+        self.nodes = pan_graph_db.db.get_table_as_dict(t.pan_graph_nodes_table_name)
+        self.edges = pan_graph_db.db.get_table_as_dict(t.pan_graph_edges_table_name)
+        # region_id is a 1-based prefixed string ("R_1", "R_2", ...) per
+        # component since pangraph_db v7, and component_id is "CP_0001"/"CP_0002"/...;
+        # uniqueness comes from the (component_id, region_id) pair, so we
+        # avoid get_table_as_dict (which would collide on the first column).
+        regions_df = pan_graph_db.db.get_table_as_dataframe(t.pan_graph_regions_table_name, error_if_no_data=False)
+        self.regions = {(str(row['component_id']), str(row['region_id'])): row.to_dict()
+                        for _, row in regions_df.iterrows()}
+        self.genome_distances = pan_graph_db.db.get_table_as_dict(t.pan_graph_genome_distances_table_name)
+        self.states = pan_graph_db.db.get_table_as_dict(t.states_table_name)
+
+        self.pangenome_graph = PangenomeGraphManager(run=self.run, progress=self.progress)
+        self.pangenome_graph_initialized = False
+
+        # which genomes the in-memory graph currently covers. `init_pangenome_graph`
+        # sets this; it is every genome in the db unless someone asked for a subset.
+        self.genomes_of_interest = list(self.genome_names)
+
+        # lazily filled by `get_genome_stats`
+        self.genome_stats = None
+
+        self.synteny_gene_clusters_gene_alignments_available = self.p_meta['gene_alignments_computed']
+
+        if not self.synteny_gene_cluster_names:
+            raise ConfigError("You seem to have no synteny gene clusters in this pan database :/ This is weird,\
+                               sad, and curious at the same time. Probably you will have to go back to\
+                               previous outputs of your workflow to make sure everything worked out properly.")
+
+        pan_graph_db.disconnect()
+
+        self.progress.end()
+
+        if self.genomes_storage_path:
+            self.genomes_storage = genomestorage.GenomeStorage(self.genomes_storage_path,
+                                                               self.p_meta['genomes_storage_hash'],
+                                                               genome_names_to_focus=self.p_meta['genome_names'],
+                                                               skip_init_functions=self.skip_init_functions,
+                                                               run=self.run,
+                                                               progress=self.progress)
+            self.genomes_storage_is_available = True
+            self.genomes_storage_has_functions = self.genomes_storage.functions_are_available
+        else:
+            self.run.warning("The pan database is being initialized without a genomes storage.")
+
+        self.run.info('Pan Graph DB', 'Initialized: %s (v. %s)' % (self.pan_graph_db_path, anvio.__pan__version__))
+
+
+    def save_state(self, state_dict, state_name):
+        last_modified = datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        TablesForStates(self.pan_graph_db_path).store_state(state_name, json.dumps(state_dict, indent=4), last_modified)
+        self.states[state_name] = {'content': json.dumps(state_dict, indent=4), 'last_modified': last_modified}
+
+
+    def get_states(self):
+        return(list(self.states.keys()))
+
+
+    def load_state(self, state='default', order='default'):
+        args = argparse.Namespace(pan_or_profile_db=self.pan_graph_db_path, target_data_table="layer_orders")
+        items_layer_order = TableForLayerOrders(args)
+
+        # Handle case where no layer orders exist (e.g., identical genomes with no newick tree)
+        layer_orders = items_layer_order.get()
+        if order in layer_orders:
+            order_dict = layer_orders[order]
+            if 'newick' in order_dict:
+                self.p_meta['newick'] = order_dict['newick']
+            else:
+                self.p_meta['newick'] = ''
+        else:
+            # No layer order exists - set empty newick
+            self.p_meta['newick'] = ''
+
+        self.p_meta['order'] = order
+        self.p_meta['state'] = state
+
+        if not len(self.states) or 'default' not in self.states:
+            raise ConfigError("Ouch. The pan-graph-db is missing a default state .. This is very bad news as anvi'o has no "
+                              "means to contiue :( Someone needs to re-generate the pan-graph-db file and NOT delete the "
+                              "default state this time :/")
+
+        if state not in self.states:
+            raise ConfigError(f"State '{state}' was not found in this pan-graph-db. Available states: {', '.join(self.states.keys())}.")
+
+        state_dict = json.loads(self.states[state]['content'])
+
+        gene_cluster_grouping_threshold = state_dict['graph_layout']['grouping_threshold']
+        max_edge_length_filter = state_dict['graph_layout']['max_edge_length']
+        groupcompress = state_dict['graph_layout']['group_compression']
+        component = state_dict['graph_layout'].get('component', 'CP_0001')
+
+        self.pangenome_graph.layout_all_components(
+            gene_cluster_grouping_threshold, groupcompress)
+        self.pangenome_graph.cut_edges(max_edge_length_filter)
+
+        region_sides_df, _ = self.pangenome_graph.summarize_all_components(
+            scope=self.p_meta.get('region_scope', 'global'))
+        self._refresh_region_caches(region_sides_df)
+        self.p_meta['component'] = str(component)
+
+
+    def rerun_state(self, gene_cluster_grouping_threshold, groupcompress, max_edge_length_filter, component='CP_0001', genomes=None):
+        """Recompute the layout, and optionally the graph itself, for the interface.
+
+        `genomes` restricts the graph to a subset of the db's genomes (see
+        `init_pangenome_graph`). The graph is only rebuilt when that set actually
+        changed, so an ordinary redraw stays as cheap as it has always been.
+        """
+        # `None` means the caller didn't ask for a subset at all; an EMPTY list means
+        # they asked for nothing, which is a different thing and is an error.
+        if genomes is None:
+            requested = list(self.genome_names)
+        else:
+            unknown = sorted(set(genomes) - set(self.genome_names))
+            if unknown:
+                raise ConfigError(f"{len(unknown)} of the genomes you asked this pan-graph to show "
+                                  f"are not in it: {', '.join(unknown[:5])}"
+                                  f"{'...' if len(unknown) > 5 else ''} :/")
+
+            requested = [g for g in self.genome_names if g in set(genomes)]
+
+            if not requested:
+                raise ConfigError("There is no such thing as a pangenome graph of zero genomes, so "
+                                  "anvi'o is going to need you to leave at least one of them on :/")
+
+        if requested != self.genomes_of_interest:
+            self.init_pangenome_graph(genomes_of_interest=requested)
+
+        args = argparse.Namespace(pan_or_profile_db=self.pan_graph_db_path, target_data_table="layer_orders")
+        items_layer_order = TableForLayerOrders(args)
+
+        # Handle case where no layer orders exist (e.g., identical genomes with no newick tree)
+        layer_orders = items_layer_order.get()
+        if self.p_meta['order'] in layer_orders:
+            order_dict = layer_orders[self.p_meta['order']]
+            if 'newick' in order_dict:
+                self.p_meta['newick'] = order_dict['newick']
+            else:
+                self.p_meta['newick'] = ''
+        else:
+            # No layer order exists - keep current newick (likely empty)
+            pass
+
+        self.pangenome_graph.layout_all_components(
+            gene_cluster_grouping_threshold, groupcompress)
+        self.pangenome_graph.cut_edges(max_edge_length_filter)
+
+        region_sides_df, _ = self.pangenome_graph.summarize_all_components(
+            scope=self.p_meta.get('region_scope', 'global'))
+        self._refresh_region_caches(region_sides_df)
+
+        # dropping genomes can dissolve a component entirely, so the one the
+        # interface last asked for may no longer be there to show
+        components = {str(d.get('component_id', 'CP_0001'))
+                      for _, d in self.pangenome_graph.graph.nodes(data=True)}
+        if str(component) not in components and components:
+            component = sorted(components, key=lambda cid: int(cid.split('_')[1]))[0]
+
+        self.p_meta['component'] = str(component)
+
+
+    def _refresh_region_caches(self, region_sides_df):
+        """Rebuild ``synteny_gene_cluster_summary_info`` and
+        ``region_sides_info`` from a freshly-computed all-components
+        ``region_sides_df``. Keyed by ``(component_id, region_id)`` so the
+        plain per-component region_ids don't collide across components.
+        """
+        if region_sides_df is None or region_sides_df.empty:
+            self.synteny_gene_cluster_summary_info = {}
+            self.region_sides_info = {}
+            return
+
+        nodes_rows = []
+        for node, data in self.pangenome_graph.graph.nodes(data=True):
+            rid = data.get('region_id')
+            if rid is None or rid == '':
+                continue
+            x, y = data.get('position', (0, 0))
+            nodes_rows.append({
+                'syn_cluster': node,
+                'component_id': str(data.get('component_id', 'CP_0001')),
+                'region_id': str(rid),
+                'x': x,
+                'y': y,
+            })
+
+        if nodes_rows:
+            nodes_df = pd.DataFrame(nodes_rows)
+            merged = pd.merge(
+                nodes_df,
+                region_sides_df.reset_index(),
+                how="left",
+                on=["component_id", "region_id"],
+            ).set_index('syn_cluster')
+            self.synteny_gene_cluster_summary_info = merged.to_dict(orient='index')
+        else:
+            self.synteny_gene_cluster_summary_info = {}
+
+        region_view = region_sides_df.reset_index()[
+            ['component_id', 'region_id', 'x_min', 'x_max', 'num_synteny_gene_clusters', 'region']
+        ]
+        self.region_sides_info = {
+            (str(row['component_id']), str(row['region_id'])): {
+                'x_min': row['x_min'],
+                'x_max': row['x_max'],
+                'num_synteny_gene_clusters': row['num_synteny_gene_clusters'],
+                'region': row['region'],
+            }
+            for _, row in region_view.iterrows()
+        }
+
+    def get_json(self):
+
+        state_dict = json.loads(self.states[self.p_meta['state']]['content'])
+        G = self.pangenome_graph.graph
+
+        active_component = str(self.p_meta.get('component', 'CP_0001'))
+
+        # Only the active component is shipped to the JS. All components
+        # were laid out and summarized server-side; the dropdown can still
+        # offer the others via meta.components_summary below, and switching
+        # triggers another rerun_state that updates self.p_meta['component'].
+        nodes = {n: d for n, d in G.nodes(data=True)
+                 if d.get('component_id', 'CP_0001') == active_component}
+        edges = {data['name']: {'source': u, 'target': v, **data}
+                 for u, v, data in G.edges(data=True)
+                 if u in nodes and v in nodes}
+
+        # Region_ids are per-component prefixed strings ("R_1", ...) since v7;
+        # strip the (component_id, region_id) tuple key down to just the
+        # region_id for the JS, which never sees a second component at once.
+        regions = {rid: info
+                   for (cid, rid), info in self.region_sides_info.items()
+                   if cid == active_component}
+
+        components_summary = {}
+        for _n, d in G.nodes(data=True):
+            cid = d.get('component_id', 'CP_0001')
+            components_summary[cid] = components_summary.get(cid, 0) + 1
+        # Sort by the numeric suffix so CP_0002 precedes CP_0010 (plain string sort
+        # would not).
+        components_summary = dict(sorted(components_summary.items(),
+                                         key=lambda kv: int(kv[0].split('_')[1])))
+
+        meta = dict(self.p_meta)
+        meta['components_summary'] = components_summary
+
+        # `genome_names` stays the full roster the db knows about -- the settings panel
+        # is built from it once and must keep a row for every genome so a hidden one can
+        # be brought back. `genomes_of_interest` is the subset the graph on screen is
+        # actually made of, and it is what the drawing code should count against.
+        meta['genomes_of_interest'] = list(self.genomes_of_interest)
+        meta['genome_stats'] = self.get_genome_stats()
+
+        export_dict = {
+            'meta': meta,
+            'states': state_dict,
+            'nodes': nodes,
+            'edges': edges,
+            'regions': regions,
+        }
+
+        return export_dict
+
+    def get_genome_stats(self):
+        """Per-genome numbers the interface can sort its genome list by.
+
+        Everything here is computed over EVERY genome in the db and EVERY node in the
+        nodes table, deliberately -- NOT over whatever subset is currently on screen.
+        A genome's contig count is a property of the genome, and how many synteny gene
+        clusters it participates in is a property of the pan-graph; neither should
+        change because the user switched a different genome off. Keeping them fixed is
+        also what stops an ordering built on them from reshuffling underfoot as genomes
+        come and go.
+
+        `num_synteny_gene_clusters` always comes back. The rest are read from the
+        genomes storage, which is optional for `anvi-display-pan-graph`, so they are
+        simply absent when it was not provided -- the interface hides the buttons it
+        has no numbers for.
+        """
+        if self.genome_stats is not None:
+            return self.genome_stats
+
+        stats = {genome: {'num_synteny_gene_clusters': 0} for genome in self.genome_names}
+
+        for _, data in self.nodes.items():
+            for genome in json.loads(data['gene_calls_json']):
+                if genome in stats:
+                    stats[genome]['num_synteny_gene_clusters'] += 1
+
+        if self.genomes_storage_is_available:
+            keys = ['num_contigs', 'total_length', 'num_genes', 'gc_content',
+                    'percent_completion', 'percent_redundancy']
+            for genome, info in self.genomes_storage.genomes_info.items():
+                if genome not in stats:
+                    continue
+                for key in keys:
+                    if info.get(key) is not None:
+                        stats[genome][key] = info[key]
+
+        self.genome_stats = stats
+
+        return self.genome_stats
+
+
+    def init_pangenome_graph(self, genomes_of_interest=None):
+        """Build the in-memory graph from the ``pan_graph_nodes``/``pan_graph_edges`` tables.
+
+        When `genomes_of_interest` is given, the graph is restricted to the subgraph
+        induced by those genomes: a node survives if at least one of them has a gene
+        call in it, and an edge survives if at least one of them walks it. Everything
+        the interface draws is derived from this graph downstream -- the layout comes
+        from `layout_all_components`, the regions and their backbone/variable calls
+        from `summarize_all_components` -- so a subset is laid out and summarized on
+        its own terms instead of inheriting the coordinates of the full genome set.
+        That is what makes it possible to watch a pangenome graph reorganize itself as
+        genomes come and go without recomputing anything from scratch.
+
+        Two things to keep in mind about what this is NOT. First, it is a subgraph of
+        the graph `anvi-pan-genome-graph` computed for ALL genomes in the pan-graph-db,
+        so the gene-endpoint fusion and remerge decisions baked into the node set still
+        reflect every one of those genomes -- this is not the same graph the engine
+        would build from the subset alone. Second, and in exchange, node ids stay
+        identical across subsets, which is precisely what makes successive subsets
+        comparable to one another.
+
+        Node types ARE recomputed, since 'core' has to mean "in every genome the user
+        is currently looking at" or the colors on the screen tell a lie.
+        """
+        if genomes_of_interest:
+            missing = sorted(set(genomes_of_interest) - set(self.genome_names))
+            if missing:
+                raise ConfigError(f"{len(missing)} of the genome names you asked this pan-graph to "
+                                  f"focus on are not in it: {', '.join(missing[:5])}"
+                                  f"{'...' if len(missing) > 5 else ''} :/")
+
+            # the db's genome order wins over whatever order the caller sent
+            requested = set(genomes_of_interest)
+            self.genomes_of_interest = [g for g in self.genome_names if g in requested]
+        else:
+            self.genomes_of_interest = list(self.genome_names)
+
+        genomes_to_keep = set(self.genomes_of_interest)
+        subsetting = len(genomes_to_keep) < len(self.genome_names)
+
+        # a fresh graph every time so this function can be called again to change the
+        # genome set without leaving nodes from a previous call behind
+        self.pangenome_graph = PangenomeGraphManager(run=self.run, progress=self.progress)
+
+        nodes_kept = set()
+        for node, data in self.nodes.items():
+            gene_calls = json.loads(data['gene_calls_json'])
+            synteny = json.loads(data['synteny_position_json'])
+
+            if subsetting:
+                gene_calls = {g: v for g, v in gene_calls.items() if g in genomes_to_keep}
+                if not gene_calls:
+                    continue
+                synteny = {g: v for g, v in synteny.items() if g in genomes_to_keep}
+
+            graph_data = {
+                'gene_cluster': data['gene_cluster_id'],
+                'gene_calls': gene_calls,
+                'synteny': synteny,
+                'type': data['node_type'],
+                'layer': self.items_additional_data_dict[node],
+                'position': (0, 0),
+                'group': '',
+                'alignment': json.loads(data['alignment_summary']),
+                'component_id': str(data['component_id']),
+            }
+            self.pangenome_graph.graph.add_node(node, **graph_data)
+            nodes_kept.add(node)
+
+        for edge, data in self.edges.items():
+            genomes = json.loads(data['genomes_json'])
+            weight = data['weight']
+
+            if subsetting:
+                if data['source'] not in nodes_kept or data['target'] not in nodes_kept:
+                    continue
+                genomes = [g for g in genomes if g in genomes_to_keep]
+                if not genomes:
+                    continue
+                # the weight IS the number of genomes that walk this edge
+                weight = float(len(genomes))
+
+            graph_data = {
+                'weight': weight,
+                'genomes': genomes,
+                'name': edge,
+                'active': True,
+                'route': [],
+                'length': 0
+            }
+            self.pangenome_graph.graph.add_edge(data['source'], data['target'], **graph_data)
+
+        if subsetting:
+            self.recompute_node_types()
+
+        self.pangenome_graph_initialized = True
+
+
+    def recompute_node_types(self):
+        """Re-type the nodes of the current (subset) graph so that 'core' means "in
+        every genome currently in the graph" rather than "in every genome in the db".
+
+        The engine's `compute_node_types` does the actual work, in its 'global' scope,
+        with both of its inputs synthesized from the graph in memory:
+
+          * `line_to_genome` only matters here for the genome denominator, and the
+            function reads node membership from the mirrored `gene_calls` dicts, so a
+            self-map over the active genomes is all it needs.
+
+          * `gene_clusters` only feeds `parent_multi_copy`. Deriving it from the
+            surviving nodes means a genome counts as multi-copy for a parent GC when it
+            appears in two or more surviving super-nodes of that GC -- the same rule the
+            'component' scope uses. It differs from the pan-db-backed version, which
+            also counts genes that never made it into the graph, but this way the answer
+            follows from what the user is actually looking at.
+
+        `rna` is a call-type override the engine applied from the CONTIGS.dbs, which is
+        not something a genome subset can change, so those nodes keep their type.
+        """
+        from anvio.pangenomegraphengine import compute_node_types
+
+        G = self.pangenome_graph.graph
+
+        rna_nodes = {n for n, d in G.nodes(data=True) if d.get('type') == 'rna'}
+
+        line_to_genome = {g: g for g in self.genomes_of_interest}
+        gene_clusters = {(genome, gene_call): n.rsplit('_', 1)[0]
+                         for n, d in G.nodes(data=True)
+                         for genome, gene_call in d['gene_calls'].items()}
+
+        compute_node_types(G, line_to_genome, gene_clusters, scope='global')
+
+        for n in rna_nodes:
+            G.nodes[n]['type'] = 'rna'
+
+    @property
+    def gene_clusters(self):
+        return self.synteny_gene_clusters
+
+    @property
+    def gene_clusters_function_sources(self):
+        return self.synteny_gene_clusters_function_sources
+
+    @property
+    def gene_clusters_functions_dict(self):
+        return self.synteny_gene_clusters_functions_dict
+
+    @property
+    def gene_clusters_functions_summary_dict(self):
+        return self.synteny_gene_clusters_functions_summary_dict
+
+    @property
+    def gene_clusters_gene_alignments_available(self):
+        return self.synteny_gene_clusters_gene_alignments_available
+
+    @property
+    def gene_clusters_initialized(self):
+        return self.synteny_gene_clusters_initialized
+
+    @property
+    def gene_cluster_names(self):
+        return self.synteny_gene_cluster_names
+
+    @property
+    def gene_clusters_gene_alignments(self):
+        return self.synteny_gene_clusters_gene_alignments
+
+    @property
+    def gene_callers_id_to_gene_cluster(self):
+        return self.gene_callers_id_to_synteny_gene_cluster
+
+    def init_synteny_gene_clusters(self):
+        for node, data in self.nodes.items():
+            if data['gene_cluster_id'] != 'GC_00000000':
+                self.synteny_gene_clusters[node] = {}
+                node_gene_calls = json.loads(data['gene_calls_json'])
+                alignment_summary = json.loads(data['alignment_summary'])
+                for genome_name in self.genome_names:
+                    self.synteny_gene_clusters[node][genome_name] = []
+                    if genome_name in node_gene_calls:
+                        gene_callers_id = node_gene_calls[genome_name]
+                        self.synteny_gene_clusters[node][genome_name] += [gene_callers_id]
+
+                        if genome_name not in self.gene_callers_id_to_synteny_gene_cluster:
+                            self.gene_callers_id_to_synteny_gene_cluster[genome_name] = {}
+
+                        self.gene_callers_id_to_synteny_gene_cluster[genome_name][gene_callers_id] = node
+
+                        if self.synteny_gene_clusters_gene_alignments_available:
+                            if genome_name not in self.synteny_gene_clusters_gene_alignments:
+                                self.synteny_gene_clusters_gene_alignments[genome_name] = {}
+
+                            self.synteny_gene_clusters_gene_alignments[genome_name][gene_callers_id] = alignment_summary[genome_name]
+
+        self.synteny_gene_clusters_initialized = True
+
+    def init_synteny_gene_clusters_functions_summary_dict(self):
+        super().init_gene_clusters_functions_summary_dict()
+
+    def init_synteny_gene_clusters_functions(self):
+        # Copying a complete function only to change some variable names does not feel
+        # very anvi'o. Therefore the functions of PanSuperClass are inherited with
+        # poperties on the equivalent synteny gene cluster variables.
+        super().init_gene_clusters_functions()
+
+    def search_for_gene_functions(self, search_terms, requested_sources=None, verbose=False, full_report=False, case_sensitive=False, exact_match=False):
+        return super().search_for_gene_functions(search_terms, requested_sources, verbose, full_report, case_sensitive, exact_match)
+
+    def get_sequences_for_synteny_gene_clusters(self, gene_clusters_dict=None, gene_cluster_names=set([]), skip_alignments=False, report_DNA_sequences=False):
+        return(super().get_sequences_for_gene_clusters(gene_clusters_dict, gene_cluster_names, skip_alignments, report_DNA_sequences, no_sequence_GCs_are_OK=True))
+
+    def get_synteny_gene_cluster_function_summary(self, gene_cluster_id, functional_annotation_source, discard_ties: bool = False, consensus_threshold: float = None):
+        return(super().get_gene_cluster_function_summary(gene_cluster_id, functional_annotation_source, discard_ties, consensus_threshold))
+
+
+    def init_collection_profile(self, collection_name):
+        if not self.synteny_gene_clusters:
+            raise ConfigError("init_collection_profile wants to initialize the collection profile for '%s', but "
+                              "synteny gene clusters have not been initialized yet :/" % collection_name)
+
+        collection, bins_info, self.gene_clusters_in_pan_db_but_not_binned = \
+            self.collections.get_trimmed_dicts(collection_name, set(self.synteny_gene_clusters.keys()))
+
+        for bin_id in collection:
+            self.collection_profile[bin_id] = {}
+
+        return collection, bins_info
+
+
 class ProfileSuperclass(object):
     """Fancy super class to deal with profile db stuff.
 
@@ -2757,6 +4278,7 @@ class ProfileSuperclass(object):
         else:
             self.items_additional_data_dict = None
             self.items_additional_data_keys = None
+            self.items_additional_data_groups = {}
 
         if super() and 'layers_additional_data_dict' in dir(self) and 'layers_additional_data_keys' in dir(self):
             pass
@@ -2857,7 +4379,7 @@ class ProfileSuperclass(object):
         elif self.collection_name and not utils.is_blank_profile(self.profile_db_path):
             self.run.warning("ProfileSuperClass found a collection focus, which means it will be initialized using only "
                              "the splits in the profile database that are affiliated with the collection %s and "
-                             "%s it describes." % (self.collection_name, \
+                             "%s it describes." % (self.collection_name,
                                                    'bins "%s" ' % ', '.join(self.bin_names) if self.bin_names else 'all bins'))
             self.split_names_of_interest = ccolections.GetSplitNamesInBins(self.args).get_split_names_only()
 
@@ -2938,14 +4460,15 @@ class ProfileSuperclass(object):
 
         self.progress.new('Initializing the profile database superclass')
         self.progress.update('Accessing the auxiliary data file')
-        self.auxiliary_data_path = get_auxiliary_data_path_for_profile_db(self.profile_db_path)
-        if not os.path.exists(self.auxiliary_data_path):
-            self.auxiliary_profile_data_available = False
-        else:
-            self.auxiliary_profile_data_available = True
-            self.split_coverage_values = auxiliarydataops.AuxiliaryDataForSplitCoverages(self.auxiliary_data_path,
-                                                                                         self.p_meta['contigs_db_hash'],
-                                                                                         db_variant=self.p_meta['db_variant'])
+        if not getattr(self, 'quick', False):
+            self.auxiliary_data_path = get_auxiliary_data_path_for_profile_db(self.profile_db_path)
+            if not os.path.exists(self.auxiliary_data_path):
+                self.auxiliary_profile_data_available = False
+            else:
+                self.auxiliary_profile_data_available = True
+                self.split_coverage_values = auxiliarydataops.AuxiliaryDataForSplitCoverages(self.auxiliary_data_path,
+                                                                                             self.p_meta['contigs_db_hash'],
+                                                                                             db_variant=self.p_meta['db_variant'])
 
         if self.collection_name and self.bin_names and len(self.bin_names) == 1 and not skip_consider_gene_dbs:
             self.progress.update('Accessing the genes database')
@@ -3008,12 +4531,17 @@ class ProfileSuperclass(object):
         self.genes_db_path = self.genes_db_path
 
 
-    def store_gene_level_coverage_stats_into_genes_db(self, parameters):
+    def store_gene_level_coverage_stats_into_genes_db(self, parameters, gene_caller_ids_to_exclude=None):
         table_for_gene_level_coverages = TableForGeneLevelCoverages(self.genes_db_path,
                                                                     parameters,
                                                                     split_names=self.split_names_of_interest,
                                                                     mode="INSEQ" if self.inseq_stats else "STANDARD",
                                                                     run=self.run)
+
+        if gene_caller_ids_to_exclude:
+            for gene_callers_id in gene_caller_ids_to_exclude:
+                if gene_callers_id in self.gene_level_coverage_stats_dict:
+                    self.gene_level_coverage_stats_dict.pop(gene_callers_id)
 
         table_for_gene_level_coverages.store(self.gene_level_coverage_stats_dict)
 
@@ -3138,15 +4666,21 @@ class ProfileSuperclass(object):
         self.progress.update('...')
 
         num_splits, counter = len(split_names), 1
+        failed_gene_caller_ids_set = set([])
         # go through all the split names
         for split_name in split_names:
             if num_splits > 10 and counter % 10 == 0:
                 self.progress.update('%d of %d splits ...' % (counter, num_splits))
 
             if len(gene_caller_ids_of_interest):
-                self.gene_level_coverage_stats_dict.update(self.get_gene_level_coverage_stats(split_name, contigs_db, gene_caller_ids_of_interest=gene_caller_ids_of_interest, **parameters))
+                gene_level_coverage_stats, failed_gene_caller_ids = self.get_gene_level_coverage_stats(split_name, contigs_db, gene_caller_ids_of_interest=gene_caller_ids_of_interest, **parameters)
             else:
-                self.gene_level_coverage_stats_dict.update(self.get_gene_level_coverage_stats(split_name, contigs_db, **parameters))
+                gene_level_coverage_stats, failed_gene_caller_ids = self.get_gene_level_coverage_stats(split_name, contigs_db, **parameters)
+
+            if len(failed_gene_caller_ids):
+                failed_gene_caller_ids_set.update(failed_gene_caller_ids)
+
+            self.gene_level_coverage_stats_dict.update(gene_level_coverage_stats)
 
             if callback and counter % callback_interval == 0:
                 callback()
@@ -3155,12 +4689,22 @@ class ProfileSuperclass(object):
 
         self.progress.end()
 
+        if len(failed_gene_caller_ids_set):
+            self.run.warning(f"Please read this carefully as something sad just happened. While anvi'o was trying to recover "
+                             f"gene level coverage stats, it became clear that a few gene calls were not found in splits they "
+                             f"were meant to be found. These genes will not be a part of any downstream reporting :/ It is "
+                             f"extremely difficult to even entertain the idea why this might have happened, we suspect it "
+                             f"is some sort of artifact left behind from the use of external gene calls. Regardless, here "
+                             f"are the gene calls that cause you this headache, in case you would like to go after this and "
+                             f"find out why is this happening: {', '.join([str(f) for f in failed_gene_caller_ids_set])}",
+                             header="🚑 SOMETHING WEIRD HAPPENED 🚑")
+
         if callback:
             callback()
         else:
             if self.genes_db_path:
                 # we computed all the stuff, and we can as well store them into the genes db.
-                self.store_gene_level_coverage_stats_into_genes_db(parameters)
+                self.store_gene_level_coverage_stats_into_genes_db(parameters, gene_caller_ids_to_exclude=failed_gene_caller_ids_set)
 
 
     def init_split_coverage_values_per_nt_dict(self, split_names=None):
@@ -3192,6 +4736,12 @@ class ProfileSuperclass(object):
         """
         # and recover the gene coverage array per position for a given sample:
         gene_coverage_values_per_nt = split_coverage[sample_name][gene_start:gene_stop]
+
+        # if we fail the following, there is something absolutely very very wrong with
+        # this gene call as it does not seem to be in the split in which it is supposed
+        # to be.
+        if not len(gene_coverage_values_per_nt):
+            return None
 
         mean_coverage = numpy.mean(gene_coverage_values_per_nt)
         detection = numpy.count_nonzero(gene_coverage_values_per_nt) / gene_length
@@ -3241,6 +4791,12 @@ class ProfileSuperclass(object):
 
         total_read_counts_in_sample = self.num_mapped_reads_per_sample[sample_name]
         gene_coverage_values_per_nt = split_coverage[sample_name][gene_start:gene_stop]
+
+        # if we fail the following, there is something absolutely very very wrong with
+        # this gene call as it does not seem to be in the split in which it is supposed
+        # to be.
+        if not len(gene_coverage_values_per_nt):
+            return None
 
         # variables for INSEQ/Tn-SEQ views
         mean_coverage = 0
@@ -3317,6 +4873,34 @@ class ProfileSuperclass(object):
 
     def get_gene_level_coverage_stats(self, split_name, contigs_db, min_cov_for_detection=0, outliers_threshold=1.5,
                                       zeros_are_outliers=False, mode=None, gene_caller_ids_of_interest=set([])):
+        """THE function that returns the gene level coverage stats.
+
+        Please note that the function returns a tuple of two items.
+
+        Returns
+        =======
+        gene_coverage_stats : dict
+            A nested dictionary that for each gene caller id, and sample name, contains
+            a dictionary that looks like this:
+                >>> (...): {'gene_callers_id': 0,
+                            'sample_name': 'USA_0114C_007D',
+                            'mean_coverage': 0.050724637681159424,
+                            'detection': 0.050724637681159424,
+                            'non_outlier_mean_coverage': 0.050724637681159424,
+                            'non_outlier_coverage_std': 0.2194348395612568,
+                            'gene_coverage_values_per_nt': array([1, 1, 1, ..., 0, 0, 0], dtype=uint16),
+                            'non_outlier_positions': array([ True,  True,  True, ...,  True,  True,  True])
+                            }, { (...)
+                >>>
+
+        failed_gene_caller_ids : set
+            A set of gene caller ids for which anvi'o failed to recover coverage
+            information for any reason.
+        """
+
+
+        failed_gene_caller_ids = set([])
+
         # sanity check
         if not isinstance(gene_caller_ids_of_interest, set):
             raise ConfigError("`gene_caller_ids_of_interest` must be of type `set`")
@@ -3337,7 +4921,7 @@ class ProfileSuperclass(object):
 
         # we have to go back, Kate :(
         if not genes_in_splits_entries:
-            return {}
+            return {}, failed_gene_caller_ids
 
         output = {}
 
@@ -3361,23 +4945,36 @@ class ProfileSuperclass(object):
             # the magic happens here:
             for sample_name in self.p_meta['samples']:
                 if self.inseq_stats:
-                    output[gene_callers_id][sample_name] = self.get_gene_level_coverage_stats_entry_for_inseq(gene_callers_id=gene_callers_id,
-                        split_coverage=split_coverage,
-                        sample_name=sample_name,
-                        gene_start=gene_start,
-                        gene_stop=gene_stop,
-                        gene_length=gene_length,
-                        outliers_threshold=outliers_threshold)
+                    gene_coverage_stats = self.get_gene_level_coverage_stats_entry_for_inseq(gene_callers_id=gene_callers_id,
+                                                                                             split_coverage=split_coverage,
+                                                                                             sample_name=sample_name,
+                                                                                             gene_start=gene_start,
+                                                                                             gene_stop=gene_stop,
+                                                                                             gene_length=gene_length,
+                                                                                             outliers_threshold=outliers_threshold)
                 else:
-                    output[gene_callers_id][sample_name] = self.get_gene_level_coverage_stats_entry_for_default(gene_callers_id=gene_callers_id,
-                        split_coverage=split_coverage,
-                        sample_name=sample_name,
-                        gene_start=gene_start,
-                        gene_stop=gene_stop,
-                        gene_length=gene_length,
-                        outliers_threshold=outliers_threshold)
+                    gene_coverage_stats = self.get_gene_level_coverage_stats_entry_for_default(gene_callers_id=gene_callers_id,
+                                                                                               split_coverage=split_coverage,
+                                                                                               sample_name=sample_name,
+                                                                                               gene_start=gene_start,
+                                                                                               gene_stop=gene_stop,
+                                                                                               gene_length=gene_length,
+                                                                                               outliers_threshold=outliers_threshold)
 
-        return output
+                if not gene_coverage_stats:
+                    # if we got a None here, it means there was something wrong with this gene caller.
+                    failed_gene_caller_ids.add(gene_callers_id)
+
+                output[gene_callers_id][sample_name] = gene_coverage_stats
+
+        # in case there are genes that failed, we need to clean up the output before
+        # we return it
+        if len(failed_gene_caller_ids):
+            for gene_callers_id in failed_gene_caller_ids:
+                output.pop(gene_callers_id)
+
+        # now good to go
+        return output, failed_gene_caller_ids
 
 
     def get_blank_variability_dict(self):
@@ -3457,7 +5054,7 @@ class ProfileSuperclass(object):
 
     def init_items_additional_data(self):
         items_additional_data = TableForItemAdditionalData(self.args)
-        self.items_additional_data_keys, self.items_additional_data_dict = items_additional_data.get()
+        self.items_additional_data_keys, self.items_additional_data_dict, self.items_additional_data_groups = items_additional_data.get_all_flattened()
 
 
     def get_split_coverages_dict(self, use_Q2Q3_coverages=False, splits_mode=False, report_contigs=False):
@@ -3488,34 +5085,35 @@ class ProfileSuperclass(object):
 
         coverage_data_of_interest = 'mean_coverage_Q2Q3' if use_Q2Q3_coverages else 'mean_coverage'
 
-        table_name = coverage_data_of_interest + '_' + ('splits' if splits_mode else 'contigs')
-
         profile_db = ProfileDatabase(self.profile_db_path)
-        split_coverages_dict, _ = profile_db.db.get_view_data(table_name)
+
+        if splits_mode:
+            # return split-level data from _splits table
+            table_name = coverage_data_of_interest + '_splits'
+            coverages_dict, _ = profile_db.db.get_view_data(table_name)
+        elif report_contigs:
+            # return contig-keyed data directly from _contigs table
+            table_name = coverage_data_of_interest + '_contigs'
+            coverages_dict, _ = profile_db.db.get_view_data(table_name, expand_to_splits=False)
+        else:
+            # return split-keyed data with contig-level values (expanded from _contigs table)
+            table_name = coverage_data_of_interest + '_contigs'
+            if hasattr(self, 'splits_basic_info'):
+                splits_basic_info = self.splits_basic_info
+            else:
+                contigs_db = ContigsDatabase(self.contigs_db_path)
+                splits_basic_info = contigs_db.db.get_table_as_dict(t.splits_info_table_name)
+                contigs_db.disconnect()
+            coverages_dict, _ = profile_db.db.get_view_data(table_name,
+                                                            splits_basic_info=splits_basic_info,
+                                                            expand_to_splits=True)
+
         profile_db.disconnect()
 
-        if report_contigs:
-            # if we are here it means the user is asking for coverages for contigs, not splits. easy peasy.
-            contigs_db = ContigsDatabase(self.contigs_db_path)
-            split_parents = contigs_db.db.get_table_as_dict(t.splits_info_table_name, columns_of_interest=['contig', 'parent'])
-            contigs_db.disconnect()
-
-            contig_coverages_dict = {}
-
-            for split_name in split_coverages_dict:
-                contig_name = split_parents[split_name]['parent']
-
-                if contig_name in contig_coverages_dict:
-                    continue
-
-                contig_coverages_dict[contig_name] = split_coverages_dict[split_name]
-
-            return contig_coverages_dict
-        else:
-            return split_coverages_dict
+        return coverages_dict
 
 
-    def init_collection_profile(self, collection_name):
+    def init_collection_profile(self, collection_name, calculate_Q2Q3_carefully=False, report_discov=False):
         profile_db = ProfileDatabase(self.profile_db_path, quiet=True)
 
         # we only have a self.collections instance if the profile super has been inherited by summary super class.
@@ -3527,14 +5125,25 @@ class ProfileSuperclass(object):
 
         # get trimmed collection and bins_info dictionaries
         collection, bins_info, self.split_names_in_profile_db_but_not_binned \
-                    = self.collections.get_trimmed_dicts(collection_name, self.split_names)
+                    = self.collections.get_trimmed_dicts(collection_name, self.split_names_of_interest if len(self.split_names_of_interest) else self.split_names)
 
         for bin_id in collection:
             self.collection_profile[bin_id] = {}
 
-        table_names = [] if self.p_meta['blank'] else constants.essential_data_fields_for_anvio_profiles
+        if getattr(self, 'quick', False):
+            table_names = []
+        else:
+            table_names = [] if self.p_meta['blank'] else constants.essential_data_fields_for_anvio_profiles
 
         samples_template = dict([(s, []) for s in self.p_meta['samples']])
+
+        if calculate_Q2Q3_carefully and not report_discov:
+            self.run.warning("The anvi'o sumarizer class is instructed (hopefully by you) to calculate Q2Q3 mean "
+                             "coverages carefully. This means, depending on the size of your dataset and the number "
+                             "of contigs in your bins this step can take much much longer than usual, since anvi'o "
+                             "will have to do a lot of sorting of very large arrays. But then you will get the best "
+                             "mean coverage values for your populations (so brace yourself).",
+                             header="💀 THINGS WILL TAKE LONGER 💀")
 
         self.progress.new(f"Collection profile for '{collection_name}'")
         for table_name in table_names:
@@ -3546,40 +5155,50 @@ class ProfileSuperclass(object):
             table_data, _ = profile_db.db.get_view_data(f'{table_name}_splits')
 
             for bin_id in collection:
-                # populate averages per bin
-                averages = copy.deepcopy(samples_template)
-
-                # These weights are used to properly account for differences in split lengths.
-                # Consider table_name == 'mean_coverage', for a bin with 2 splits. Without
-                # weighting, if one split is length 100 with coverage 100 and the other is length
-                # 900 wth coverage 500, the mean_coverage for this bin is (100 + 500)/2 = 300. But
-                # more accurately, mean_coverage of this bin is 100*[100/1000] + 500*[900/1000] =
-                # 460
-                weights = []
-
-                for split_name in collection[bin_id]:
-                    if split_name not in table_data:
-                        continue
-
-                    weights.append(self.splits_basic_info[split_name]['length'])
-
+                # if we also have to report DisCov, we'll need to call CoverageStats on these arrays later anyway, so we skip it here
+                if calculate_Q2Q3_carefully and table_name == 'mean_coverage_Q2Q3' and not report_discov:
+                    self.collection_profile[bin_id][table_name] = {}
+                    # we need to do something specific here.
                     for sample_name in samples_template:
-                        averages[sample_name].append(table_data[split_name][sample_name])
+                        nucleotide_level_coverage_values = numpy.array([])
+                        for split_name in collection[bin_id]:
+                            nucleotide_level_coverage_values = numpy.append(nucleotide_level_coverage_values, self.split_coverage_values.get(split_name)[sample_name])
+                        stats = utils.CoverageStats(nucleotide_level_coverage_values)
+                        self.collection_profile[bin_id][table_name][sample_name] = stats.mean_Q2Q3
+                else:
+                    # populate averages per bin
+                    averages = copy.deepcopy(samples_template)
 
-                # finalize averages per bin:
-                for sample_name in samples_template:
-                    # weights is automatically normalized in numpy.average such that sum(weights) == 1
-                    averages[sample_name] = numpy.average([a or 0 for a in averages[sample_name]], weights=weights)
+                    # These weights are used to properly account for differences in split lengths.
+                    # Consider table_name == 'mean_coverage', for a bin with 2 splits. Without
+                    # weighting, if one split is length 100 with coverage 100 and the other is length
+                    # 900 wth coverage 500, the mean_coverage for this bin is (100 + 500)/2 = 300. But
+                    # more accurately, mean_coverage of this bin is 100*[100/1000] + 500*[900/1000] =
+                    # 460
+                    weights = []
 
-                self.collection_profile[bin_id][table_name] = averages
+                    for split_name in collection[bin_id]:
+                        if split_name not in table_data:
+                            continue
+
+                        weights.append(self.splits_basic_info[split_name]['length'])
+
+                        for sample_name in samples_template:
+                            averages[sample_name].append(table_data[split_name][sample_name])
+
+                    # finalize averages per bin:
+                    for sample_name in samples_template:
+                        # weights is automatically normalized in numpy.average such that sum(weights) == 1
+                        averages[sample_name] = numpy.average([a or 0 for a in averages[sample_name]], weights=weights)
+
+                    self.collection_profile[bin_id][table_name] = averages
 
         # generating precent recruitment of each bin plus __splits_not_binned__ in each sample:
-        coverage_table_data, _ = profile_db.db.get_view_data('mean_coverage_splits')
-
         self.bin_percent_recruitment_per_sample = {}
-        if self.p_meta['blank']:
+        if self.p_meta['blank'] or getattr(self, 'quick', False):
             pass
         else:
+            coverage_table_data, _ = profile_db.db.get_view_data('mean_coverage_splits')
             for sample in self.p_meta['samples']:
                 percents = {}
                 all_coverages_in_sample = sum([d[sample] for d in list(coverage_table_data.values())])
@@ -3652,7 +5271,8 @@ class DatabasesMetaclass(ProfileSuperclass, ContigsSuperclass, object):
         ContigsSuperclass.__init__(self, self.args, self.run, self.progress)
         ProfileSuperclass.__init__(self, self.args, self.run, self.progress)
 
-        self.init_split_sequences()
+        if not getattr(self, 'quick', False) and not getattr(self, 'light_summary', False):
+            self.init_split_sequences()
 
 
 ####################################################################################################
@@ -3683,7 +5303,8 @@ class ProfileDatabase:
 
         for key in ['min_contig_length', 'SNVs_profiled', 'SCVs_profiled', 'INDELs_profiled',
                     'merged', 'blank', 'items_ordered', 'report_variability_full', 'num_contigs',
-                    'min_coverage_for_variability', 'max_contig_length', 'num_splits', 'total_length']:
+                    'min_coverage_for_variability', 'max_contig_length', 'num_splits',
+                    'total_length', 'skip_edges_for_variant_profiling']:
             try:
                 self.meta[key] = int(self.meta[key])
             except:
@@ -3727,6 +5348,10 @@ class ProfileDatabase:
         self.db.create_table(t.collections_contigs_table_name, t.collections_contigs_table_structure, t.collections_contigs_table_types)
         self.db.create_table(t.collections_splits_table_name, t.collections_splits_table_structure, t.collections_splits_table_types)
         self.db.create_table(t.states_table_name, t.states_table_structure, t.states_table_types)
+        self.db.create_table(t.protein_abundances_table_name, t.protein_abundances_table_structure, t.protein_abundances_table_types)
+        self.db.create_table(t.metabolite_abundances_table_name, t.metabolite_abundances_table_structure, t.metabolite_abundances_table_types)
+        self.db.create_table(t.zero_coverage_splits_table_name, t.zero_coverage_splits_table_structure, t.zero_coverage_splits_table_types)
+        self.db.create_table(t.zero_coverage_contigs_table_name, t.zero_coverage_contigs_table_structure, t.zero_coverage_contigs_table_types)
 
         return self.db
 
@@ -3858,15 +5483,17 @@ class PanDatabase:
             return
 
         self.meta = dbi(self.db_path, expecting=self.db_type).get_self_table()
-
-        for key in ['num_genomes', 'gene_cluster_min_occurrence', 'use_ncbi_blast', 'exclude_partial_gene_calls', \
-                    'num_gene_clusters', 'num_genes_in_gene_clusters', 'gene_alignments_computed', 'items_ordered']:
+        for key in ['num_genomes', 'gene_cluster_min_occurrence', 'use_ncbi_blast', 'exclude_partial_gene_calls',
+                    'num_gene_clusters', 'num_genes_in_gene_clusters', 'gene_alignments_computed', 'items_ordered',
+                    'reaction_network_ko_annotations_hash', 'reaction_network_kegg_database_release',
+                    'reaction_network_modelseed_database_sha']:
             try:
                 self.meta[key] = int(self.meta[key])
             except:
                 pass
 
-        for key in ['min_percent_identity', 'minbit', 'mcl_inflation']:
+        for key in ['min_percent_identity', 'minbit', 'mcl_inflation',
+                    'reaction_network_consensus_threshold', 'reaction_network_discard_ties']:
             try:
                 self.meta[key] = float(self.meta[key])
             except:
@@ -3890,6 +5517,9 @@ class PanDatabase:
 
         # creating empty default tables for pan specific operations:
         self.db.create_table(t.pan_gene_clusters_table_name, t.pan_gene_clusters_table_structure, t.pan_gene_clusters_table_types)
+        self.db.create_table(t.pan_reaction_network_reactions_table_name, t.pan_reaction_network_reactions_table_structure, t.pan_reaction_network_reactions_table_types)
+        self.db.create_table(t.pan_reaction_network_metabolites_table_name, t.pan_reaction_network_metabolites_table_structure, t.pan_reaction_network_metabolites_table_types)
+        self.db.create_table(t.pan_reaction_network_kegg_table_name, t.pan_reaction_network_kegg_table_structure, t.pan_reaction_network_kegg_table_types)
 
         # creating empty default tables for standard anvi'o pan dbs
         self.db.create_table(t.item_additional_data_table_name, t.item_additional_data_table_structure, t.item_additional_data_table_types)
@@ -3927,6 +5557,92 @@ class PanDatabase:
         self.db.disconnect()
 
 
+class PanGraphDatabase:
+    """To create an empty pan graph database, and/or access to one."""
+    def __init__(self, db_path, run=run, progress=progress, quiet=True):
+        self.db = None
+        self.db_path = db_path
+        self.db_type = 'pan-graph'
+
+        self.run = run
+        self.progress = progress
+        self.quiet = quiet
+
+        self.init()
+
+
+    def init(self):
+        if not os.path.exists(self.db_path):
+            return
+
+        self.meta = dbi(self.db_path, expecting=self.db_type).get_self_table()
+        # FIXME: Identify all the integer values in the self table to explicitly
+        # cast them to int here:
+        for key in ['num_nodes', 'num_edges', 'num_genomes', 'gene_alignments_computed']:
+            try:
+                self.meta[key] = int(self.meta[key])
+            except:
+                pass
+
+        for key in []:
+            try:
+                self.meta[key] = float(self.meta[key])
+            except:
+                pass
+
+        # open the database
+        self.db = db.DB(self.db_path, anvio.__pangraph__version__)
+
+        self.run.info('Pan Graph database', 'An existing database, %s, has been initiated.' % self.db_path, quiet=self.quiet)
+        #self.run.info('Genomes', '%d found' % len(self.genomes), quiet=self.quiet)
+
+
+    def touch(self):
+        # FIXME
+        is_db_ok_to_create(self.db_path, self.db_type)
+
+        self.db = db.DB(self.db_path, anvio.__pangraph__version__, new_database=True)
+
+        # creating empy standard db tables for pan graph dbs
+        self.db.create_table(t.states_table_name, t.states_table_structure, t.states_table_types)
+        self.db.create_table(t.collections_info_table_name, t.collections_info_table_structure, t.collections_info_table_types)
+        self.db.create_table(t.collections_bins_info_table_name, t.collections_bins_info_table_structure, t.collections_bins_info_table_types)
+        self.db.create_table(t.collections_contigs_table_name, t.collections_contigs_table_structure, t.collections_contigs_table_types)
+        self.db.create_table(t.collections_splits_table_name, t.collections_splits_table_structure, t.collections_splits_table_types)
+        self.db.create_table(t.item_additional_data_table_name, t.item_additional_data_table_structure, t.item_additional_data_table_types)
+        self.db.create_table(t.item_orders_table_name, t.item_orders_table_structure, t.item_orders_table_types)
+        self.db.create_table(t.layer_additional_data_table_name, t.layer_additional_data_table_structure, t.layer_additional_data_table_types)
+        self.db.create_table(t.layer_orders_table_name, t.layer_orders_table_structure, t.layer_orders_table_types)
+
+        # creating empty default tables for pan graph specific operations:
+        self.db.create_table(t.pan_graph_nodes_table_name, t.pan_graph_nodes_table_structure, t.pan_graph_nodes_table_types)
+        self.db.create_table(t.pan_graph_edges_table_name, t.pan_graph_edges_table_structure, t.pan_graph_edges_table_types)
+        self.db.create_table(t.pan_graph_regions_table_name, t.pan_graph_regions_table_structure, t.pan_graph_regions_table_types)
+        self.db.create_table(t.pan_graph_genome_distances_table_name, t.pan_graph_genome_distances_table_structure, t.pan_graph_genome_distances_table_types)
+
+        return self.db
+
+
+    def create(self, meta_values={}):
+        self.touch()
+
+        for key in meta_values:
+            self.db.set_meta_value(key, meta_values[key])
+
+        self.db.set_meta_value('creation_date', time.time())
+
+        # know thyself
+        self.db.set_meta_value('db_type', self.db_type)
+
+        self.disconnect()
+
+        self.run.info('Pan Graph database', 'A new database, %s, has been created.' % (self.db_path), quiet=self.quiet)
+
+
+    def disconnect(self):
+        self.db.disconnect()
+
+
 class ContigsDatabase:
     """To create an empty contigs database and/or access one."""
 
@@ -3954,8 +5670,7 @@ class ContigsDatabase:
         try:
             for key in ['split_length', 'kmer_size', 'total_length', 'num_splits', 'num_contigs',
                         'genes_are_called', 'splits_consider_gene_calls', 'scg_taxonomy_was_run',
-                        'trna_taxonomy_was_run', 'external_gene_calls', 'external_gene_amino_acid_seqs',
-                        'skip_predict_frame']:
+                        'trna_taxonomy_was_run', 'external_gene_calls', 'external_gene_amino_acid_seqs', 'skip_predict_frame']:
                 self.meta[key] = int(self.meta[key])
         except KeyError:
             raise ConfigError("Oh no :( There is a contigs database here at '%s', but it seems to be broken :( It is very "
@@ -3973,7 +5688,7 @@ class ContigsDatabase:
 
         # set a project name for the contigs database without any funny
         # characters to make sure it can be used programmatically later.
-        self.meta['project_name_str'] = self.meta['project_name'].translate({ord(c): "_" for c in "\"'!@#$%^&*()[]{};:,./<>?\|`~-=_+ "}).replace('__', '_') \
+        self.meta['project_name_str'] = self.meta['project_name'].strip().translate({ord(c): "_" for c in "\"'!@#$%^&*()[]{};:,./<>?\|`~-=_+ "}).replace('__', '_').strip('_') \
                                 if self.meta['project_name'] else '___'.join(['UNKNOWN', self.meta['contigs_db_hash']])
 
         if 'creation_date' not in self.meta:
@@ -3997,8 +5712,14 @@ class ContigsDatabase:
         return time.time()
 
 
-    def get_hash(self):
-        return 'hash' + str('%08x' % random.randrange(16**8))
+    def get_hash(self, contig_digests=None):
+        """Returns the deterministic hash that describes the identity of this contigs database.
+
+        Please see `utils.get_contigs_db_hash` to learn what goes into this hash. The database
+        must have its contig sequences, splits, and gene calls in place before this is called.
+        """
+
+        return utils.get_contigs_db_hash(self.db, contig_digests=contig_digests)
 
 
     def touch(self, db_variant='unknown'):
@@ -4025,6 +5746,9 @@ class ContigsDatabase:
         self.db.create_table(t.genes_taxonomy_table_name, t.genes_taxonomy_table_structure, t.genes_taxonomy_table_types)
         self.db.create_table(t.contig_sequences_table_name, t.contig_sequences_table_structure, t.contig_sequences_table_types)
         self.db.create_table(t.gene_function_calls_table_name, t.gene_function_calls_table_structure, t.gene_function_calls_table_types)
+        self.db.create_table(t.reaction_network_reactions_table_name, t.reaction_network_reactions_table_structure, t.reaction_network_reactions_table_types)
+        self.db.create_table(t.reaction_network_metabolites_table_name, t.reaction_network_metabolites_table_structure, t.reaction_network_metabolites_table_types)
+        self.db.create_table(t.reaction_network_kegg_table_name, t.reaction_network_kegg_table_structure, t.reaction_network_kegg_table_types)
         self.db.create_table(t.gene_amino_acid_sequences_table_name, t.gene_amino_acid_sequences_table_structure, t.gene_amino_acid_sequences_table_types)
         self.db.create_table(t.splits_info_table_name, t.splits_info_table_structure, t.splits_info_table_types)
         self.db.create_table(t.contigs_info_table_name, t.contigs_info_table_structure, t.contigs_info_table_types)
@@ -4033,9 +5757,11 @@ class ContigsDatabase:
         self.db.create_table(t.trna_taxonomy_table_name, t.trna_taxonomy_table_structure, t.trna_taxonomy_table_types)
         self.db.create_table(t.nucleotide_additional_data_table_name, t.nucleotide_additional_data_table_structure, t.nucleotide_additional_data_table_types)
         self.db.create_table(t.amino_acid_additional_data_table_name, t.amino_acid_additional_data_table_structure, t.amino_acid_additional_data_table_types)
+        self.db.create_table(t.contig_classification_table_name, t.contig_classification_table_structure, t.contig_classification_table_types)
 
         if db_variant == 'trnaseq':
             self.db.create_table(t.trna_seed_feature_table_name, t.trna_seed_feature_table_structure, t.trna_seed_feature_table_types)
+            self.db.create_table(t.trna_gene_hits_table_name, t.trna_gene_hits_table_structure, t.trna_gene_hits_table_types)
 
         return self.db
 
@@ -4055,13 +5781,14 @@ class ContigsDatabase:
         if len(missing_gene_calls):
             raise ConfigError("Your contigs database has %d genes, but it's missing %d of %d gene calls "
                               "you want to remove from it :/ This doesn't make sense. Here is one of those "
-                              "gene calls that were not in your database: %d" % \
+                              "gene calls that were not in your database: %d" %
                                     (len(gene_calls_in_db), len(missing_gene_calls), len(gene_caller_ids_to_remove), gene_caller_ids_to_remove[-1]))
 
         self.run.warning('%d gene calls %d is being removed from your contigs '
                          'database' % (len(gene_calls_in_db), len(gene_caller_ids_to_remove)))
 
         # tables from which the gene calls  to remove gene calls from:
+        # TODO: Add functionality to remove data from reaction/metabolite tables associated with GCIDs.
         tables_dict = {
                     t.gene_function_calls_table_name: ('gene_callers_id', gene_caller_ids_to_remove),
                     t.gene_amino_acid_sequences_table_name: ('gene_callers_id', gene_caller_ids_to_remove),
@@ -4117,7 +5844,7 @@ class ContigsDatabase:
 
 
     def remove_data_from_db(self, tables_dict):
-        """This is quite an experimental function to clean up tables in contgis databases. Use with caution.
+        """This is quite an experimental function to clean up tables in contigs databases. Use with caution.
 
            The expected tables dict should follow this structure:
 
@@ -4149,14 +5876,15 @@ class ContigsDatabase:
         db_variant = A('db_variant') or 'unknown'
         project_name = A('project_name')
         description_file_path = A('description')
-        split_length = A('split_length')
-        kmer_size = A('kmer_size')
+        split_length = A('split_length') or 20000
+        kmer_size = A('kmer_size') or 4
         skip_gene_calling = A('skip_gene_calling')
         external_gene_calls_file_path = A('external_gene_calls')
         skip_mindful_splitting = A('skip_mindful_splitting')
         ignore_internal_stop_codons = A('ignore_internal_stop_codons')
         skip_predict_frame= A('skip_predict_frame')
         prodigal_translation_table = A('prodigal_translation_table')
+        prodigal_single_mode = A('prodigal_single_mode')
 
         if external_gene_calls_file_path:
             filesnpaths.is_proper_external_gene_calls_file(external_gene_calls_file_path)
@@ -4166,7 +5894,7 @@ class ContigsDatabase:
                               "skipped. Please make up your mind.")
 
         if (external_gene_calls_file_path or skip_gene_calling) and prodigal_translation_table:
-            raise ConfigError("You asked anvi'o to %s, yet you set a specific translation table for prodigal. These "
+            raise ConfigError("You asked anvi'o to %s, yet you set a specific translation table for pyrodigal-gv. These "
                               "parameters do not make much sense and anvi'o is kindly asking you to make up your "
                               "mind." % ('skip gene calling' if skip_gene_calling else 'use external gene calls'))
 
@@ -4204,7 +5932,7 @@ class ContigsDatabase:
 
         if description_file_path:
             filesnpaths.is_file_plain_text(description_file_path)
-            description = open(os.path.abspath(description_file_path), 'rU').read()
+            description = open(os.path.abspath(description_file_path), 'r').read()
         else:
             description = ''
 
@@ -4223,7 +5951,7 @@ class ContigsDatabase:
                 raise ConfigError("At least one of the deflines in your FASTA File does not comply with the 'simple deflines' "
                                   "requirement of anvi'o. You can either use the script `anvi-script-reformat-fasta` to take "
                                   "care of this issue, or read this section in the tutorial to understand the reason behind "
-                                  "this requirement (anvi'o is very upset for making you do this): %s" % \
+                                  "this requirement (anvi'o is very upset for making you do this): %s" %
                                        ('http://merenlab.org/2016/06/22/anvio-tutorial-v2/#take-a-look-at-your-fasta-file'))
 
             if len(fasta.seq) < kmer_size:
@@ -4303,10 +6031,6 @@ class ContigsDatabase:
         self.db.set_meta_value('project_name', project_name)
         self.db.set_meta_value('description', description)
 
-        # this will be the unique information that will be passed downstream whenever this db is used:
-        contigs_db_hash = self.get_hash()
-        self.db.set_meta_value('contigs_db_hash', contigs_db_hash)
-
         # set split length variable in the meta table
         self.db.set_meta_value('split_length', split_length)
 
@@ -4330,7 +6054,8 @@ class ContigsDatabase:
                         skip_predict_frame=skip_predict_frame,
                     )
                 except ConfigError as e:
-                    os.remove(self.db_path)
+                    if os.path.exists(self.db_path):
+                        os.remove(self.db_path)
                     raise ConfigError(e.clear_text())
             else:
                 gene_calls_tables.call_genes_and_populate_genes_in_contigs_table()
@@ -4357,6 +6082,8 @@ class ContigsDatabase:
         if external_gene_calls_file_path:
             self.run.info('External gene calls file have AA sequences?', external_gene_calls_include_amino_acid_sequences, mc='green')
             self.run.info('Proper frames will be predicted?', (not skip_predict_frame), mc='green')
+        else:
+            self.run.info('Is pyrodigal-gv run in single mode?', ('YES' if prodigal_single_mode else 'NO'), mc='green')
 
         self.run.info('Ignoring internal stop codons?', ignore_internal_stop_codons)
         self.run.info('Splitting pays attention to gene calls?', (not skip_mindful_splitting))
@@ -4364,6 +6091,13 @@ class ContigsDatabase:
         # here we will process each item in the contigs fasta file.
         fasta = u.SequenceSource(contigs_fasta)
         db_entries_contig_sequences = []
+
+        # here we define a variable to keep per-contig digests so we can compute a structurally
+        # deterministic / meaningful hash for this contigs database once it is created. we will
+        # collect the digest in the South Loop below (so it is more ridiculously expensive)
+        # rather than reading all sequences back from the database later since we are already
+        # going through every sequence there anyway
+        contig_digests = []
 
         contigs_kmer_table = KMerTablesForContigsAndSplits('kmer_contigs', k=kmer_size)
         splits_kmer_table = KMerTablesForContigsAndSplits('kmer_splits', k=kmer_size)
@@ -4375,6 +6109,10 @@ class ContigsDatabase:
 
         # THE INFAMOUS GEN CONTGS DB LOOP (because it is so costly, we call it South Loop)
         self.progress.new('The South Loop', progress_total_items=total_number_of_contigs)
+
+        mem_tracker = terminal.TrackMemory(at_most_every=5)
+        mem_usage, mem_diff = mem_tracker.start()
+
         fasta.reset()
         while next(fasta):
             self.progress.increment()
@@ -4382,7 +6120,11 @@ class ContigsDatabase:
             contig_name = fasta.id
             contig_sequence = fasta.seq
 
-            self.progress.update('Contig "%d" ' % fasta.pos)
+            if mem_tracker.measure():
+                mem_usage = mem_tracker.get_last()
+                mem_diff = mem_tracker.get_last_diff()
+
+            self.progress.update('Contig "%d" | MEMORY 🧠 %s (%s) ' % (fasta.pos, mem_usage, mem_diff))
 
             genes_in_contig = contig_name_to_gene_start_stops[contig_name] if contig_name in contig_name_to_gene_start_stops else set([])
 
@@ -4398,7 +6140,7 @@ class ContigsDatabase:
 
             self.progress.append('and %d nts. Now computing: auxiliary ... ' % contig_length)
             if genes_in_contig:
-                nt_position_info_list = self.compress_nt_position_info(contig_length, genes_in_contig, genes_in_contigs_dict)
+                nt_position_info_list = self.compress_nt_position_info(contig_name, contig_length, genes_in_contig, genes_in_contigs_dict)
                 nt_positions_table.append(contig_name, nt_position_info_list)
 
             contig_kmer_freq = contigs_kmer_table.get_kmer_freq(contig_sequence)
@@ -4418,6 +6160,7 @@ class ContigsDatabase:
                 splits_info_table.append(split_name, contig_sequence[start:end], order, start, end, contig_gc_content, contig_name)
 
             db_entries_contig_sequences.append((contig_name, contig_sequence), )
+            contig_digests.append(utils.get_digest_for_contig_sequence(contig_name, contig_sequence))
 
         self.progress.end()
 
@@ -4429,6 +6172,12 @@ class ContigsDatabase:
         splits_info_table.store(self.db)
 
         self.db._exec_many('''INSERT INTO %s VALUES (?,?)''' % t.contig_sequences_table_name, db_entries_contig_sequences)
+
+        # at this point we know the contig sequences, the splits, and the gene calls, and we are
+        # read to compute the hash that describes the identity of this contigs-db, and set it
+        # for good
+        contigs_db_hash = self.get_hash(contig_digests=contig_digests)
+        self.db.set_meta_value('contigs_db_hash', contigs_db_hash)
 
         # set some useful meta values:
         self.db.set_meta_value('num_contigs', contigs_info_table.total_contigs)
@@ -4445,25 +6194,32 @@ class ContigsDatabase:
         self.db.set_meta_value('scg_taxonomy_database_version', None)
         self.db.set_meta_value('trna_taxonomy_was_run', False)
         self.db.set_meta_value('trna_taxonomy_database_version', None)
+        self.db.set_meta_value('reaction_network_ko_annotations_hash', None)
+        self.db.set_meta_value('reaction_network_kegg_database_release', None)
+        self.db.set_meta_value('reaction_network_modelseed_database_sha', None)
+        self.db.set_meta_value('reaction_network_consensus_threshold', None)
+        self.db.set_meta_value('reaction_network_discard_ties', None)
+        self.db.set_meta_value('contig_classification_sources', None)
         self.db.set_meta_value('creation_date', self.get_date())
         self.disconnect()
 
         if not skip_gene_calling:
             gene_calls_tables.populate_genes_in_splits_tables()
 
-        self.run.info('Contigs database', 'A new database, %s, has been created.' % (self.db_path), quiet=self.quiet)
+        self.run.info('Contigs database', f'A new db has been created at {self.db_path}', quiet=self.quiet)
+        self.run.info('Identity hash', contigs_db_hash, quiet=self.quiet)
         self.run.info('Number of contigs', contigs_info_table.total_contigs, quiet=self.quiet)
         self.run.info('Number of splits', splits_info_table.total_splits, quiet=self.quiet)
         self.run.info('Total number of nucleotides', contigs_info_table.total_nts, quiet=self.quiet)
         self.run.info('Gene calling step skipped', skip_gene_calling, quiet=self.quiet)
         self.run.info("Splits broke genes (non-mindful mode)", skip_mindful_splitting, quiet=self.quiet)
         self.run.info('Desired split length (what the user wanted)', split_length, quiet=self.quiet)
-        self.run.info("Average split length (what anvi'o gave back)", (int(round(numpy.mean(recovered_split_lengths)))) \
-                                                                        if recovered_split_lengths \
+        self.run.info("Average split length (what anvi'o gave back)", (int(round(numpy.mean(recovered_split_lengths))))
+                                                                        if recovered_split_lengths
                                                                             else "(Anvi'o did not create any splits)", quiet=self.quiet)
 
 
-    def compress_nt_position_info(self, contig_length, genes_in_contig, genes_in_contigs_dict):
+    def compress_nt_position_info(self, contig_name, contig_length, genes_in_contig, genes_in_contigs_dict):
         """Compress info regarding each nucleotide position in a given contig into a small int
 
         Every nucleotide position is represented by four bits depending on whether they occur in a
@@ -4498,10 +6254,24 @@ class ContigsDatabase:
         # first we create a list of zeros for each position of the contig
         nt_position_info_list = [0] * contig_length
 
+        # to keep track of things that didn't work
+        gene_caller_ids_that_failed = []
+
         coding = constants.gene_call_types['CODING']
 
         for gene_unique_id, start, stop in genes_in_contig:
             gene_call = genes_in_contigs_dict[gene_unique_id]
+
+            if (start > contig_length) or (stop > contig_length):
+                if not anvio.DEBUG:
+                    os.remove(self.db_path)
+                raise ConfigError(f"Something is wrong with your external gene calls file. It seems "
+                                  f"that the gene with gene callers id {gene_unique_id}, on contig "
+                                  f"{contig_name}, has positions that go beyond the length of the contig. "
+                                  f"Specifically, the length of the contig is {contig_length}, but the "
+                                  f"gene starts at position {start} and goes to position {stop}. We've "
+                                  f"removed the partially-created contigs database for you (but you can "
+                                  f"see it if you re-run your command with the `--debug` flag).")
 
             if gene_call['call_type'] != coding:
                 for nt_position in range(start, stop):
@@ -4532,16 +6302,36 @@ class ContigsDatabase:
                 else: # finding out that it actually is #1661
                     continue # NEXT
 
-            if gene_call['direction'] == 'f':
-                for nt_position in range(start, stop, 3):
-                    nt_position_info_list[nt_position] = 4
-                    nt_position_info_list[nt_position + 1] = 2
-                    nt_position_info_list[nt_position + 2] = 1
-            elif gene_call['direction'] == 'r':
-                for nt_position in range(stop - 1, start - 1, -3):
-                    nt_position_info_list[nt_position] = 4
-                    nt_position_info_list[nt_position - 1] = 2
-                    nt_position_info_list[nt_position - 2] = 1
+            try:
+                if gene_call['direction'] == 'f':
+                    for nt_position in range(start, stop, 3):
+                        nt_position_info_list[nt_position] = 4
+                        nt_position_info_list[nt_position + 1] = 2
+                        nt_position_info_list[nt_position + 2] = 1
+                elif gene_call['direction'] == 'r':
+                    for nt_position in range(stop - 1, start - 1, -3):
+                        nt_position_info_list[nt_position] = 4
+                        nt_position_info_list[nt_position - 1] = 2
+                        nt_position_info_list[nt_position - 2] = 1
+            except IndexError:
+                # FIXME: Please see https://github.com/merenlab/anvio/issues/2020 to see why this was necessary.
+                #        Which also shows it is important to address this differently to make sure we better
+                #        support eukaryotic organisms:
+                gene_caller_ids_that_failed.append(gene_unique_id)
+
+                # As a solution here we simply mark those nucleotide positions as of unknown nature,
+                for nt_position in range(start, stop):
+                    nt_position_info_list[nt_position] = 8
+
+                # and move on to the next gene on the contig
+                continue
+
+        if len(gene_caller_ids_that_failed):
+            progress.reset()
+            run.warning(f"There were some problmes while anvi'o was trying to identify which nucleotides occur in which codon "
+                        f"positions. These problems occurred in the following gene calls: {', '.join([str(g) for g in gene_caller_ids_that_failed])}. "
+                        f"Please read this message for more information: https://github.com/merenlab/anvio/issues/2020#issuecomment-1341028673.",
+                        header=f"SNAFU WITH CONTIG `{contig_name}`")
 
         return nt_position_info_list
 
@@ -4618,7 +6408,13 @@ class TRNASeqDatabase:
             self.db.set_meta_value(key, meta_values[key])
 
         self.db.set_meta_value('creation_date', time.time())
-        self.db.set_meta_value(self.db_type + '_db_hash', 'hash' + str('%08x' % random.randrange(16**8)))
+
+        # here we set the hash for the trnaseq-db. unlike the way we do it for contigs-db
+        # files (which allows us to be extremely specific to the content and structure), the
+        # hash for trnaseq-db is just random. that is OK, but if we end up generating
+        # hundreds of thousands of these databases at some point, we may want to be a bit
+        # more careful here to avoid unintended collisions
+        self.db.set_meta_value(self.db_type + '_db_hash', utils.get_random_hash())
 
         # know thyself
         self.db.set_meta_value('db_type', self.db_type)
@@ -4693,7 +6489,7 @@ class AA_counts(ContigsSuperclass):
 
         if not self.collection_name in collections_info_table:
             valid_collections = ', '.join(list(collections_info_table.keys()))
-            raise ConfigError("'%s' is not a valid collection name. But %s: '%s'." \
+            raise ConfigError("'%s' is not a valid collection name. But %s: '%s'."
                                     % (self.collection_name,
                                        'these are' if len(valid_collections) > 1 else 'this is',
                                        valid_collections))
@@ -4706,7 +6502,7 @@ class AA_counts(ContigsSuperclass):
 
             missing_bins = [b for b in bin_names_of_interest if b not in bin_names_in_collection]
             if len(missing_bins):
-                raise ConfigError("Some bin names you declared do not appear to be in the collection %s." \
+                raise ConfigError("Some bin names you declared do not appear to be in the collection %s."
                                             % self.collection_name)
         else:
             bin_names_of_interest = bin_names_in_collection
@@ -4800,7 +6596,7 @@ def get_description_in_db(anvio_db_path, run=run):
 
 def update_description_in_db_from_file(anvio_db_path, description_file_path, run=run):
     filesnpaths.is_file_plain_text(description_file_path)
-    description = open(os.path.abspath(description_file_path), 'rU').read()
+    description = open(os.path.abspath(description_file_path), 'r').read()
 
     update_description_in_db(anvio_db_path, description, run=run)
 
@@ -4822,7 +6618,7 @@ def update_description_in_db(anvio_db_path, description, run=run):
                     "and %d characters." % (db_type, len(description.split()), len(description)))
 
 
-def do_hierarchical_clustering_of_items(anvio_db_path, clustering_configs, split_names=[], database_paths={}, input_directory=None, default_clustering_config=None, \
+def do_hierarchical_clustering_of_items(anvio_db_path, clustering_configs, split_names=[], database_paths={}, input_directory=None, default_clustering_config=None,
                                 distance=constants.distance_metric_default, linkage=constants.linkage_method_default, run=run, progress=progress):
     """This is just an orphan function that computes hierarchical clustering w results
        and calls the `add_items_order_to_db` function with correct input.

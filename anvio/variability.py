@@ -1,5 +1,3 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 
 """Classes to make sense of single nucleotide variation"""
 
@@ -11,8 +9,7 @@ import anvio
 from anvio.errors import ConfigError
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -108,11 +105,11 @@ class ProcessAlleleCounts:
                                    has %d positions, but sequence has %d." % (key, len(self.d[key]), len(sequence)))
 
         if len(sequence) != allele_counts.shape[1]:
-            raise ConfigError("ProcessAlleleCounts :: allele_counts has %d positions, but sequence has %d." \
+            raise ConfigError("ProcessAlleleCounts :: allele_counts has %d positions, but sequence has %d."
                               % (len(sequence), allele_counts.shape[1]))
 
         if len(allele_to_array_index) != allele_counts.shape[0]:
-            raise ConfigError("ProcessAlleleCounts :: allele_counts has %d rows, but the allele_to_array_index dictionary has %d." \
+            raise ConfigError("ProcessAlleleCounts :: allele_counts has %d rows, but the allele_to_array_index dictionary has %d."
                               % (allele_counts.shape[0], len(allele_to_array_index)))
 
         self.min_coverage_for_variability = min_coverage_for_variability
@@ -448,7 +445,8 @@ class ProcessIndelCounts(object):
                     cov = (self.coverage[pos] + self.coverage[pos+1])/2
             else:
                 # The coverage is the average of the NT coverages that the deletion occurs over
-                cov = np.mean(self.coverage[pos:pos+indel['length']])
+                # plus the number of reads that have the deletion at that position
+                cov = np.mean(self.coverage[pos:pos+indel['length']]) + indel['count']
 
             # Filter the entry if need be
             if cov < self.min_coverage_for_variability:
@@ -467,5 +465,3 @@ class ProcessIndelCounts(object):
             self.indels[indel_hash]['coverage'] = cov
 
         self.indels = {k: v for k, v in self.indels.items() if k not in indel_hashes_to_remove}
-
-

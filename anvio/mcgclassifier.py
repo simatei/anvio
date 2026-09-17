@@ -1,5 +1,3 @@
-# -*- coding: utf-8
-# pylint: disable=line-too-long
 """
     Classes to classify genes based on coverages across metagenomes.
 
@@ -26,8 +24,7 @@ from anvio.errors import ConfigError, FilesNPathsError
 from matplotlib.backends.backend_pdf import PdfPages
 
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2018, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -92,7 +89,7 @@ class MetagenomeCentricGeneClassifier:
         if self.exclude_samples:
             # check that there is a file like this
             filesnpaths.is_file_exists(self.exclude_samples)
-            self.samples_to_exclude = set([l.split('\t')[0].strip() for l in open(self.exclude_samples, 'rU').readlines()])
+            self.samples_to_exclude = set([l.split('\t')[0].strip() for l in open(self.exclude_samples, 'r').readlines()])
 
             if not self.samples_to_exclude:
                 raise ConfigError("You asked to exclude samples, but provided an empty list.")
@@ -102,7 +99,7 @@ class MetagenomeCentricGeneClassifier:
         if self.include_samples:
             # check that there is a file like this
             filesnpaths.is_file_exists(self.include_samples)
-            self.samples_to_include = set([l.split('\t')[0].strip() for l in open(self.include_samples, 'rU').readlines()])
+            self.samples_to_include = set([l.split('\t')[0].strip() for l in open(self.include_samples, 'r').readlines()])
 
             if not self.samples_to_include:
                 raise ConfigError("You provided an empty list of samples to include.")
@@ -314,7 +311,7 @@ class MetagenomeCentricGeneClassifier:
             fig.suptitle("%s - histogram of non-outliers" % sample)
             # adding the mean and std of the non-outliers as text to the plot
             text_for_hist = u'$\mu = %d$\n $\sigma = %d$' %\
-                                (self.samples_coverage_stats_dicts['non_outlier_mean_coverage'][sample],\
+                                (self.samples_coverage_stats_dicts['non_outlier_mean_coverage'][sample],
                                  self.samples_coverage_stats_dicts['non_outlier_coverage_std'][sample])
             ax.text(0.8, 0.9, text_for_hist, ha='center', va='center', transform=ax.transAxes)
             plt.savefig(pdf_output_file, format='pdf')
@@ -432,7 +429,7 @@ class MetagenomeCentricGeneClassifier:
 
 
     def get_gene_coverage_consistency(self, gene_id):
-        """ return true if the gene's coverage is consistent accross positive samples, False otherwise."""
+        """ return true if the gene's coverage is consistent across positive samples, False otherwise."""
 
         # TODO: make sure coverage_consistency_dict has been initiated
         if self.gene_class_df.loc[gene_id, 'occurence_in_positive_samples'] == 0:
@@ -462,7 +459,7 @@ class MetagenomeCentricGeneClassifier:
         """
 
         if gene_specificity:
-            # return True if the the gene occurs in all positive samples.
+            # return True if the gene occurs in all positive samples.
             return self.gene_class_df.loc[gene_id, 'occurence_in_positive_samples'] == len(self.positive_samples)
         else:
             # return True if the gene occurs in all positive AND all negative samples
@@ -508,7 +505,7 @@ class MetagenomeCentricGeneClassifier:
         # the results of the classifier per sample
 
         for sample in self.samples_detection_information:
-            TSC = [g for g in self.gene_class_df.index if (self.gene_class_df.loc[g,'coverage_consistency'] and \
+            TSC = [g for g in self.gene_class_df.index if (self.gene_class_df.loc[g,'coverage_consistency'] and
                                                             self.gene_class_df.loc[g,'core'])]
             self.samples_detection_information['number_of_taxon_specific_core_detected'] = len(TSC)
 
@@ -621,11 +618,11 @@ def get_non_outliers_information(v, MAD_threshold=2.5, zeros_are_outliers=False)
     return non_outlier_indices, d
 
 # The order of the strings is very important since it is used in get_class_string
-class_short_names = ['NNA', 'SNA', 'NCA',\
-                     'SCA', 'NNC', 'SNC',\
+class_short_names = ['NNA', 'SNA', 'NCA',
+                     'SCA', 'NNC', 'SNC',
                      'NCC', 'SCC']
-class_long_names = ['Non-specific_Non-consistent_Accessory', 'Specific_Non-consistent_Accessory', 'Non-specific_Consistent_Accessory',\
-                    'Specific_Consistent_Accessory', 'Non-specific_Non-consistent_Core', 'Specific_Non-consistent_Core',\
+class_long_names = ['Non-specific_Non-consistent_Accessory', 'Specific_Non-consistent_Accessory', 'Non-specific_Consistent_Accessory',
+                    'Specific_Consistent_Accessory', 'Non-specific_Non-consistent_Core', 'Specific_Non-consistent_Core',
                     'Non-specific_Consistent_Core', 'Specific_Consistent_Core']
 class_short_name_long_name_dict = dict(zip(class_short_names,class_long_names))
 

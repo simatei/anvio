@@ -1,11 +1,14 @@
 /**
  * Javascript library to visualize anvi'o charts
  *
- *  Author: A. Murat Eren <a.murat.eren@gmail.com>
- *  Credits: Özcan Esen, Gökmen Göksel, Tobias Paczian.
- *  Copyright 2015, The anvio Project
+ *  Authors: A. Murat Eren <a.murat.eren@gmail.com>
+ *           Ozcan Esen
+ *           Isaac Fink <iafink@uchicago.edu>
+ *           Matthew Klein <mtt.l.kln@gmail.com>
+ *           Gökmen Göksel
+ *           Tobias Paczian
  *
- * This file is part of anvi'o (<https://github.com/meren/anvio>).
+ *  Copyright 2015-2021, The anvi'o project (http://anvio.org)
  *
  * Anvi'o is a free software. You can redistribute this program
  * and/or modify it under the terms of the GNU General Public
@@ -43,6 +46,12 @@ var charts;
 var brush;
 var inspect_mode;
 var highlightBoxes;
+// gene_callers_id strings (for the inspected split) that matched a function search on the main
+// page. populated in loadAll() from localStorage. see search.js.
+var search_highlighted_genes = [];
+// solid pale-amber soft-pill accent for those genes — opaque so it never blends with the
+// translucent grey band behind the gene arrows, and a quiet contrast to the green gene arrows.
+var search_highlight_color = '#F7DFBB';
 var indels_enabled;
 var show_nucleotides = true;
 var maxNucleotidesInWindow = 300;
@@ -51,10 +60,75 @@ var gene_offset_y = 0;
 var select_boxes = {};
 var curr_height;
 var show_cags_in_split = true;
+var thresh_count_gene_colors = 1;
+var order_gene_colors_by_count = true;
+var indel_sequences = {};
+var indel_sequence_counter = 0;
+var indel_sequence_preview_length = 60;
+var chart_margin;
+var chart_content_width;
 
-var mcags;
 
-var cog_annotated = false, kegg_annotated = false;
+function escape_html(value) {
+  return String(value).replace(/[&<>"']/g, function(character) {
+    return {
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    }[character];
+  });
+}
+
+
+function get_indel_sequence_key(indel) {
+  indel_sequence_counter += 1;
+  return 'indel_sequence_' + indel_sequence_counter;
+}
+
+
+function show_indel_sequence(sequence_key) {
+  show_sequence_modal('INDEL Sequence', indel_sequences[sequence_key]);
+}
+
+
+function get_indel_sequence_cell_html(indel) {
+  var sequence = indel['sequence'] || '';
+
+  if(sequence.length <= indel_sequence_preview_length) {
+    return '<code style="white-space: normal; word-break: break-all; color: inherit;">' + escape_html(sequence) + '</code>';
+  }
+
+  var sequence_key = get_indel_sequence_key(indel);
+  var sequence_header = '>' + indel['type'] + '_pos_' + indel['pos'] + '_contig_pos_' + indel['pos_in_contig'] + '_length_' + indel['length'];
+  indel_sequences[sequence_key] = sequence_header + '\n' + sequence;
+
+  return '<a href="#" onclick="show_indel_sequence(\'' + sequence_key + '\'); return false;">' +
+         '<code style="white-space: normal; word-break: break-all; color: inherit;">' + escape_html(sequence.substring(0, indel_sequence_preview_length)) + '[...]</code>' +
+         '</a>';
+}
+
+
+function get_indel_popover_html(indel) {
+  var type = (indel['type'] == 'INS') ? 'Insertion' : 'Deletion';
+
+  return '<span class="popover-close-button" onclick="$(this).closest(\'.popover\').popover(\'hide\');"></span> \
+          <h3>' + type + '</h3> \
+          <table class="table table-striped" style="width: 100%; text-align: left; font-size: 12px;"> \
+              <tr><td>Position in split</td><td>' + indel['pos'] +'</td></tr> \
+              <tr><td>Position in contig</td><td>' + indel['pos_in_contig'] +'</td></tr> \
+              <tr><td>Reference</td><td>' + escape_html(indel['reference']) +'</td></tr> \
+              <tr><td>Sequence</td><td>' + get_indel_sequence_cell_html(indel) +'</td></tr> \
+              <tr><td>Type</td><td>' + type +'</td></tr> \
+              <tr><td>Length</td><td>' + indel['length'] +'</td></tr> \
+              <tr><td>Count</td><td>' + indel['count'] +'</td></tr> \
+              <tr><td>Corresponding gene call</td><td>' + ((indel['corresponding_gene_call'] == -1) ? 'No gene or in partial gene': indel['corresponding_gene_call']) +'</td></tr> \
+              <tr><td>Codon order in gene</td><td>' + ((indel['codon_order_in_gene'] == -1) ? 'No gene or in noncoding gene': indel['codon_order_in_gene']) +'</td></tr> \
+              <tr><td>Base position in codon</td><td>' + ((indel['base_pos_in_codon'] == 0) ? 'No gene or in noncoding gene': indel['base_pos_in_codon']) +'</td></tr> \
+              <tr><td>Coverage</td><td>' + indel['coverage'] +'</td></tr> \
+          </table>';
+}
 
 function loadAll() {
     info("Initiated");
@@ -84,39 +158,59 @@ function loadAll() {
     });
 
     contig_id = getParameterByName('id');
-    highlight_gene = getParameterByName('highlight_gene') == 'true';
-    gene_mode = getParameterByName('gene_mode') == 'true';
+    highlight_gene = getParameterByName('highlight_gene') === 'true';
+    gene_mode = getParameterByName('gene_mode') === 'true';
 
-    if (typeof localStorage.state === 'undefined')
-    {
-        state = {}
+    // if this split was highlighted on the main page via a function (annotation) search, mark the
+    // matching genes so the user doesn't have to click every gene to find them. in gene_mode
+    // `contig_id` is a gene id rather than a split name, so this is a no-op there.
+    if (!gene_mode) {
+        try {
+            let shg = JSON.parse(localStorage.search_highlighted_genes || '{}');
+            if (shg[contig_id]) {
+                search_highlighted_genes = shg[contig_id].map(x => '' + x);
+            }
+        } catch (e) { /* malformed or absent key: feature stays inactive */ }
     }
-    else
-    {
-        state = JSON.parse(localStorage.state);
+
+    state = typeof localStorage.state === 'undefined' ? {} : JSON.parse(localStorage.state);
+
+    // Give URL parameter priority so `anvi-inspect` can force SNVs on initial load.
+    const showSnvsParam = getParameterByName('show_snvs');
+    if (showSnvsParam !== null && showSnvsParam !== '') {
+        state['snvs_enabled'] = showSnvsParam === 'true';
+    } else if (state['snvs_enabled'] == null) {
+        state['snvs_enabled'] = false;
     }
 
-    if(state['snvs_enabled'] == null) {
-        state['snvs_enabled'] = getParameterByName('show_snvs') == 'true';
+    if (state['show_highlights'] == null) {
+        state['show_highlights'] = true;
     }
 
-    if(state['show_highlights'] == null) state['show_highlights'] = true;
-
-    var endpoint = (gene_mode ? 'charts_for_single_gene' : 'charts');
+    const endpoint = gene_mode ? 'charts_for_single_gene' : 'charts';
 
     info("Sending ajax request to gather split data");
     $.ajax({
             type: 'POST',
             cache: false,
-            url: '/data/' + endpoint + '/' + state['order-by'] + '/' + contig_id,
+            url: '/data/' + endpoint + '/' + encodeURIComponent(state['order-by']) + '/' + encodeURIComponent(contig_id),
             data: {'state': JSON.stringify(state)},
-            success: function(contig_data) {
+            success: function(response) {
                 info("Received split data from the server");
-                state = contig_data['state'];
-                page_header = contig_data.title;
-                layers = contig_data.layers;
-                coverage = contig_data.coverage;
-                sequence = contig_data.sequence;
+                state = response['state'];
+
+                // Initialize SNV visibility before processing variability so maxVariability is computed correctly.
+                const showSnvsParam = getParameterByName('show_snvs');
+                if (showSnvsParam !== null && showSnvsParam !== '') {
+                    state['snvs_enabled'] = showSnvsParam === 'true';
+                } else if (state['snvs_enabled'] == null) {
+                    state['snvs_enabled'] = false;
+                }
+
+                page_header = response.title;
+                layers = response.layers;
+                coverage = response.coverage;
+                sequence = response.sequence;
                 variability = [];
                 indels = [];
 
@@ -126,10 +220,10 @@ function loadAll() {
                     for (var l=0; l<4; l++) {
                         variability[i][l] = [];
                         for (var h=0; h<coverage[i].length; h++) {
-                            if (contig_data.variability[i][l].hasOwnProperty(h)) {
-                                variability[i][l].push(contig_data.variability[i][l][h]);
-                                if (state['snvs_enabled'] && contig_data.variability[i][l][h] > maxVariability) {
-                                    maxVariability = contig_data.variability[i][l][h];
+                            if (response.variability[i][l].hasOwnProperty(h)) {
+                                variability[i][l].push(response.variability[i][l][h]);
+                                if (state['snvs_enabled'] && response.variability[i][l][h] > maxVariability) {
+                                    maxVariability = response.variability[i][l][h];
                                 }
                             } else {
                                 variability[i][l].push(0);
@@ -137,9 +231,10 @@ function loadAll() {
                         }
                     }
                 }
+                state['snvs_enabled'] = state['snvs_enabled'] ?? getParameterByName('show_snvs') === 'true';
 
-                competing_nucleotides = contig_data.competing_nucleotides;
-                indels = contig_data.indels;
+                competing_nucleotides = response.competing_nucleotides;
+                indels = response.indels;
 
                 info("Building indels table");
                 for(var i=0; i<indels.length; i++) {
@@ -155,11 +250,11 @@ function loadAll() {
                   }
                 }
 
-                previous_contig_name = contig_data.previous_contig_name;
-                next_contig_name = contig_data.next_contig_name;
-                index = contig_data.index;
-                total = contig_data.total;
-                genes = contig_data.genes;
+                previous_contig_name = response.previous_contig_name;
+                next_contig_name = response.next_contig_name;
+                index = response.index;
+                total = response.total;
+                genes = response.genes;
 
                 // if the gene is in reverse direction, we here we will add
                 // a reversed copy of the amino acid sequence so we can show
@@ -211,32 +306,19 @@ function loadAll() {
 
                 $('#range-box').append(`<div style="display: inline-block; margin-bottom:10px;" class="form-inline"> \
                                         Selection range from
-                                            <input class="form-control input-sm" id="brush_start" type="text" value="0" size="5">
+                                            <input class="form-control input-xs col-4" id="brush_start" type="text" value="0" size="3">
                                         to
-                                            <input class="form-control input-sm" id="brush_end" type="text" value="${sequence.length}" size="5">\
+                                            <input class="form-control input-xs col-4" id="brush_end" type="text" value="${sequence ? sequence.length : 0}" size="3">\
                                     </div>`);
 
                 info("Checking for gene functional annotations");
                 geneParser = new GeneParser(genes);
-                geneParser["data"].forEach(function(gene) {
-                  if(gene.functions != null) {
-                    if(gene.functions.hasOwnProperty("COG20_CATEGORY")) {
-                      gene.functions["COG_CATEGORY"] = gene.functions["COG20_CATEGORY"];
-                      gene.functions["COG_FUNCTION"] = gene.functions["COG20_FUNCTION"];
-                    } else if(gene.functions.hasOwnProperty("COG14_CATEGORY")) {
-                      gene.functions["COG_CATEGORY"] = gene.functions["COG14_CATEGORY"];
-                      gene.functions["COG_FUNCTION"] = gene.functions["COG14_FUNCTION"];
-                    }
-
-                    if(gene.functions.hasOwnProperty("COG_CATEGORY")) cog_annotated = true;
-                    if(gene.functions.hasOwnProperty("KEGG_Class")) kegg_annotated = true;
-                    if(cog_annotated && kegg_annotated) return;
-                  }
-                });
 
                 if(!state['highlight-genes']) state['highlight-genes'] = {};
-                state['large-indel'] = 10;
-                $("#largeIndelInput").val(state['large-indel']);
+                if(state['show_insertion_size_whiskers'] == null) state['show_insertion_size_whiskers'] = true;
+                if(state['min-insertion-length-whisker'] == null) state['min-insertion-length-whisker'] = 50;
+                $("#toggle_insertion_size_whiskers_box").attr("checked", state['show_insertion_size_whiskers']);
+                $("#minInsertionLengthWhiskerInput").val(state['min-insertion-length-whisker']);
                 state['min-indel-coverage'] = 0;
                 //$("#minIndelInput").val(state['min-indel-coverage']);
 
@@ -249,25 +331,13 @@ function loadAll() {
                 if(state['fixed-y-scale'] == null) state['fixed-y-scale'] = false;
 
                 // adjust menu options
-                if(!indels_enabled && (!state['snvs_enabled'] || maxVariability==0)) {
-                  $('#toggleSNVIndelTable').hide();
-                  $("#indels").hide();
-                  $('#settings-section-info-SNV-warning').append("Note: SNVs and indels are disabled for this split.");
-                  $('#settings-section-info-SNV-warning').show();
+                manageSNVsState(state, maxVariability);
+
+                if (!indels_enabled && (!state['snvs_enabled'] || maxVariability == 0)) {
+                    console.log("Hiding SNVs and indels due to the condition being met.");
+                    // Code to hide SNVs and indels
                 } else {
-                  if(!indels_enabled) {
-                    $('#indels').hide();
-                    $('#indels_picker').hide();
-                    $('#settings-section-info-SNV-warning').append("Note: indels are disabled for this split.");
-                    $('#settings-section-info-SNV-warning').show();
-                  }
-                  if(!state['snvs_enabled'] || maxVariability==0) {
-                    $('#snv_picker').hide();
-                    state['snv_scale_bottom'] = state['snv_scale_dir_up'] = false;
-                    $('#snv_scale_box, #scale_dir_box').attr("checked", "unchecked");
-                    $('#settings-section-info-SNV-warning').append("Note: SNVs are disabled for this split.");
-                    $('#settings-section-info-SNV-warning').show();
-                  }
+                    console.log("SNVs and indels should be visible.");
                 }
 
                 // create function color menu and table; set default color states
@@ -279,25 +349,14 @@ function loadAll() {
                   state['source-colors'] = default_source_colors;
                 }
                 generateFunctionColorTable(state['source-colors'], "Source", highlight_genes=state['highlight-genes'], show_cags_in_split);
-                mcags = Object.keys(default_source_colors);
-                if(cog_annotated) {
+                for(fn of getFunctionalAnnotations()) {
                   $('#gene_color_order').append($('<option>', {
-                    value: 'COG',
-                    text: 'COG'
+                    value: fn,
+                    text: fn
                   }));
-
-                  if(!state.hasOwnProperty('cog-colors')) {
-                    state['cog-colors'] = default_COG_colors
-                  }
-                }
-                if(kegg_annotated) {
-                  $('#gene_color_order').append($('<option>', {
-                    value: 'KEGG',
-                    text: 'KEGG'
-                  }));
-
-                  if(!state.hasOwnProperty('kegg-colors')) {
-                    state['kegg-colors'] = default_KEGG_colors
+                  let prop = fn.toLowerCase() + '-colors';
+                  if(!state.hasOwnProperty(prop)) {
+                    state[prop] = getCustomColorDict(fn);
                   }
                 }
 
@@ -357,38 +416,41 @@ function loadAll() {
 
                 // on initial load from main interface
                 if(state['state-name'] != current_state_name) {
-                  $.ajax({
-                          type: 'GET',
-                          cache: false,
-                          url: '/state/get/' + state['state-name'],
-                          success: function(response) {
-                              try {
-                                  if(!response){
-                                      // FIXME: This means we are likely in stand-alone mode where the inspection page
-                                      // is called via `anvi-inspect` and without going through the main interface.
-                                      // In this case there is no state, and no other data to be read from, and we
-                                      // fail to show SNVs and INDELs even when they are there, which is not the best
-                                      // behavior here. leaving this here so we remember:
-                                      toastr.error("You probably are here via `anvi-inspect`, and due to some technical issues, "
-                                                   + "the interface is being initialized without any SNV or INDEL data :/ Anvi'o "
-                                                   + "developers apologize for this shortcoming.");
-                                  } else {
-                                      clusteringData = response[1]['data'];
-                                      info("Loading ordering data");
-                                      loadOrderingAdditionalData(response[1]);
+                    current_state_name = state['state-name'];
 
-                                      info("Processing state data from the server");
-                                      processState(state['state-name'], response[0]);
-                                  }
-                              } catch(e) {
-                                  console.error("Exception thrown", e.stack);
-                                  toastr.error('Failed to parse state data, ' + e);
-                                  defer.reject();
-                                  return;
-                              }
-                              waitingDialog.hide();
-                          }
-                  });
+                    $.ajax({
+                        type: 'GET',
+                        cache: false,
+                        url: '/state/get/' + state['state-name'],
+                        success: function(response) {
+                            try {
+                                // FIXME: This means we are likely in stand-alone mode where the inspection page
+                                // is called via `anvi-inspect` and without going through the main interface.
+                                // In this case there is no state, and no other data to be read from, and we
+                                // fail to show SNVs and INDELs even when they are there, which is not the best
+                                // behavior here. leaving this here so we remember:
+
+                                if (!response || response.length < 2) {
+                                   // We didn't get what we expect -- let's go back?
+                                    return;
+                                }
+
+                                clusteringData = response[1]['data'];
+                                info("Loading ordering data");
+                                loadOrderingAdditionalData(response[1]);
+                            } catch (e) {
+                                console.error("Exception thrown", e.stack);
+                                toastr.error('Failed to parse state data, ' + e);
+                            } finally {
+                                waitingDialog.hide();
+                            }
+                        },
+                        error: function(jqXHR, textStatus, errorThrown) {
+                            console.error("AJAX error: ", textStatus, errorThrown);
+                            toastr.error('Failed to load state data from the server. Please try again later.');
+                            waitingDialog.hide();
+                        }
+                    });
                 }
 
                 info("Setting event listeners");
@@ -450,34 +512,27 @@ function loadAll() {
                     }
                 });
 
-                $('#gene_color_order').on('focus', function() {
-                    Object.keys(state['highlight-genes']).forEach(gene_id => {
-                      state['highlight-genes'][gene_id] = $('#picker_' + gene_id).attr('color');
-                    });
-
-                }).change(function() {
+                $('#gene_color_order').change(function() {
                     state['gene-fn-db'] = $(this).val();
-                    switch($(this).val()) {
-                      case "COG":
-                        mcags = Object.keys(COG_categories);
-                        break;
-                      case "KEGG":
-                        mcags = Object.keys(KEGG_categories);
-                        break;
-                      case "Source":
-                        mcags = Object.keys(default_source_colors);
-                    }
                     resetFunctionColors(state[$(this).val().toLowerCase() + '-colors']);
                     redrawArrows();
                     $(this).blur();
                 });
 
-                $('#largeIndelInput').on('keydown', function(e) {
+                $('#thresh_count').on('keydown', function(e) {
+                  if (e.keyCode == 13) { // 13 = enter key
+                    filterColorTable($(this).val());
+                    $(this).blur();
+                  }
+                });
+
+                $('#minInsertionLengthWhiskerInput').on('keydown', function(e) {
                   if(e.keyCode == 13) { // 13 = enter key
-                    if($(this).val() < 1 || $(this).val() > 9999) {
-                      alert("Invalid value, value needs to be in range 1-9999");
+                    if($(this).val() < 0 || $(this).val() > 999999) {
+                      alert("Invalid value, value needs to be in range 0-999999");
                     } else {
-                      state['large-indel'] = $(this).val();
+                      state['min-insertion-length-whisker'] = $(this).val();
+                      createCharts(state);
                       $(this).blur();
                     }
                   }
@@ -515,6 +570,16 @@ function loadAll() {
                           },
                       });
                   if($('div.indels-disabled').length > 0) $('div.indels-disabled').remove();
+                });
+                $('#toggle_insertion_size_whiskers_box').on('change', function() {
+                  waitingDialog.show('Drawing ...',
+                      {
+                          dialogSize: 'sm',
+                          onShow: function() {
+                              toggleInsertionSizeWhiskers();
+                              waitingDialog.hide();
+                          },
+                      });
                 });
                 $('#snv_scale_box').on('change', function() {
                   waitingDialog.show('Drawing ...',
@@ -554,6 +619,33 @@ function loadAll() {
                 });
             }
         });
+}
+
+function manageSNVsState(state, maxVariability) {
+    // Hide or show elements based on SNVs and indels state
+    if (!indels_enabled && (!state.snvs_enabled || (maxVariability === 0 && !state.snvs_enabled))) {
+        $('#toggleSNVIndelTable').hide();
+        $("#indels").hide();
+        $('#settings-section-info-SNV-warning').append("Note: SNVs and indels are disabled for this split.");
+        $('#settings-section-info-SNV-warning').show();
+    } else {
+        if (!indels_enabled) {
+            $('#indels').hide();
+            $('#indels_picker').hide();
+            $('#snv_picker').show();
+            $('#toggleSNVIndelTable').show();
+            $('#settings-section-info-SNV-warning').append("Note: indels are disabled for this split.");
+            $('#settings-section-info-SNV-warning').show();
+        }
+        else if (!state.snvs_enabled || maxVariability === 0) {
+            $('#snv_picker').hide();
+            $('#toggleSNVIndelTable').show();
+            state['snv_scale_bottom'] = state['snv_scale_dir_up'] = false;
+            $('#snv_scale_box, #scale_dir_box').attr("checked", "unchecked");
+            $('#settings-section-info-SNV-warning').append("Note: SNVs are disabled for this split.");
+            $('#settings-section-info-SNV-warning').show();
+        }
+    }
 }
 
 function drawHighlightBoxes() {
@@ -611,61 +703,74 @@ function get_box_id_for_AA(aa, id_start) {
   return id;
 }
 
-/*
- *  Generates KEGG color table html given a color palette.
- *
- *  Params:
- *   - fn_colors:         a dictionary matching each category to a hex color code
- *   - fn_type:           a string indicating function category type: one of "COG", "KEGG", "Source"
- *   - highlight_genes:   a dictionary matching specific gene caller IDs to hex colors to override other coloring
- *   - filter_to_split: if true, filters categories to only those shown in the split
- */
-function generateFunctionColorTable(fn_colors, fn_type, highlight_genes={}, filter_to_split) {
+
+ /*
+  *  Generates functional annotation color table for a given color palette.
+  *
+  *  @param fn_colors :       dict matching each category to a hex color code to override defaults
+  *  @param fn_type :         string indicating function category type
+  *  @param highlight_genes : a dictionary matching specific gene caller IDs to hex colors to override other coloring
+  *  @param filter_to_split : if true, filters categories to only those shown in the split
+  *  @param sort_by_count   : if true, sort annotations by # occurrences, otherwise sort alphabetically
+  *  @param thresh_count    : int indicating min # occurences required for a given category to be included in the table
+  */
+function generateFunctionColorTable(fn_colors, fn_type, highlight_genes=null, filter_to_split=true, sort_by_count=order_gene_colors_by_count, thresh_count=thresh_count_gene_colors) {
   info("Generating gene functional annotation color table");
-  var db = (function(type){
-    switch(type) {
-      case "COG":
-        return COG_categories;
-      case "KEGG":
-        return KEGG_categories;
-      case "Source":
-        return default_source_colors;
-      default:
-        console.log("Warning: Invalid type for function color table");
-        return null;
-    }
-  })(fn_type);
-  if(db == null) return;
 
-  $('#tbody_function_colors').empty();
+  let db, counts;
+  if(fn_type == 'Source') {
+    db = default_source_colors;
+  } else {
+    counts = [];
 
-  if(fn_type != "Source" && filter_to_split) {
-    var new_colors = {};
+    // Traverse categories
     for(gene of genes) {
-      if(gene.functions && gene.functions[fn_type + "_CATEGORY"]) {
-        new_colors[gene.functions[fn_type + "_CATEGORY"][0][0]] = fn_colors[gene.functions[fn_type + "_CATEGORY"][0][0]]
-      }
+      let cag = getCagForType(gene.functions, fn_type);
+      counts.push(cag ? cag : "None");
     }
-    if(Object.keys(new_colors).length > 0) fn_colors = new_colors;
+
+    // Get counts for each category
+    counts = counts.reduce((counts, val) => {
+      counts[val] = counts[val] ? counts[val]+1 : 1;
+      return counts;
+    }, {});
+
+    // Filter by count
+    let count_removed = 0;
+    counts = Object.fromEntries(
+      Object.entries(counts).filter(([cag,count]) => {
+        if(count < thresh_count) count_removed += count;
+        return count >= thresh_count || cag == "None";
+      })
+    );
+
+    // Save pre-sort order
+    let order = {};
+    for(let i = 0; i < Object.keys(counts).length; i++) {
+      order[Object.keys(counts)[i]] = i;
+    }
+
+    // Sort categories
+    counts = Object.fromEntries(
+      Object.entries(counts).sort(function(first, second) {
+        return sort_by_count ? second[1] - first[1] : first[0].localeCompare(second[0]);
+      })
+    );
+    if(count_removed > 0) counts["Other"] = count_removed;
+
+    // Create custom color dict from categories
+    db = getCustomColorDict(fn_type, cags=Object.keys(counts), order=order);
   }
 
-  Object.keys(db).forEach(function(category){
-    if(!(category in fn_colors)) {
-      return;
-    }
-    var category_name = (fn_type == "Source" ? category : db[category]);
+  // Override default values with any values supplied to fn_colors
+  if(fn_colors) {
+    Object.keys(db).forEach(cag => { if(Object.keys(fn_colors).includes(cag)) db[cag] = fn_colors[cag] });
+  }
 
-    var tbody_content =
-     '<tr id="picker_row_' + category + '"> \
-        <td></td> \
-        <td> \
-          <div id="picker_' + category + '" class="colorpicker" color="' + fn_colors[category] + '" background-color="' + fn_colors[category] + '" style="background-color: ' + fn_colors[category] + '; margin-right:16px; margin-left:16px"></div> \
-        </td> \
-        <td>' + category_name + '</td> \
-      </tr>';
-
-    $('#tbody_function_colors').append(tbody_content);
-  });
+  $('#tbody_function_colors').empty();
+  Object.keys(db).forEach(category =>
+    appendColorRow(fn_type == 'Source' ? category : category + " (" + counts[category] + ")", category, db[category])
+  );
 
   $('.colorpicker').colpick({
       layout: 'hex',
@@ -674,47 +779,33 @@ function generateFunctionColorTable(fn_colors, fn_type, highlight_genes={}, filt
       onChange: function(hsb, hex, rgb, el, bySetColor) {
           $(el).css('background-color', '#' + hex);
           $(el).attr('color', '#' + hex);
-
-          state[$('#gene_color_order').val().toLowerCase() + '-colors'][el.id.substring(7)] = '#' + hex;
+          let category = el.id.substring(7).replaceAll('_', ' ');
+          state[$('#gene_color_order').val().toLowerCase() + '-colors'][category] = '#' + hex;
           if (!bySetColor) $(el).val(hex);
       }
   }).keyup(function() {
       $(this).colpickSetColor(this.value);
   });
 
-  if(!isEmpty(highlight_genes)) {
-
+  if(highlight_genes) {
     for(gene of genes) {
-      var gene_callers_id = "" + gene.gene_callers_id;
-      if(Object.keys(highlight_genes).includes(gene_callers_id)) {
-        var tbody_content =
-         '<tr id="picker_row_' + gene_callers_id + '"> \
-            <td></td> \
-            <td> \
-              <div id="picker_' + gene_callers_id + '" class="colorpicker" color="' + highlight_genes[gene_callers_id] + '" background-color="' + highlight_genes[gene_callers_id] + '" style="background-color: ' + highlight_genes[gene_callers_id] + '; margin-right:16px; margin-left:16px"></div> \
-            </td> \
-            <td>Gene ID: ' + gene_callers_id + '</td> \
-          </tr>';
-
-        $('#tbody_function_colors').prepend(tbody_content);
-
-        $('#picker_' + gene_callers_id).colpick({
-            layout: 'hex',
-            submit: 0,
-            colorScheme: 'light',
-            onChange: function(hsb, hex, rgb, el, bySetColor) {
-                $(el).css('background-color', '#' + hex);
-                $(el).attr('color', '#' + hex);
-
-                state['highlight-genes'][el.id.substring(7)] = '#' + hex;
-                if (!bySetColor) $(el).val(hex);
-            }
-        }).keyup(function() {
-            $(this).colpickSetColor(this.value);
-        });
-      }
+      let gene_id = "" + gene.gene_callers_id;
+      if(Object.keys(highlight_genes).includes(gene_id)) appendColorRow("Gene ID: " + gene_id, gene_id, highlight_genes[gene_id], prepend=true);
     }
-
+    $('.colorpicker').colpick({
+        layout: 'hex',
+        submit: 0,
+        colorScheme: 'light',
+        onChange: function(hsb, hex, rgb, el, bySetColor) {
+            $(el).css('background-color', '#' + hex);
+            $(el).attr('color', '#' + hex);
+            let category = el.id.substring(7).replaceAll('_', ' ');
+            state['highlight-genes'][category] = '#' + hex;
+            if (!bySetColor) $(el).val(hex);
+        }
+    }).keyup(function() {
+        $(this).colpickSetColor(this.value);
+    });
   }
 }
 
@@ -727,6 +818,12 @@ function toggleSNVs() {
 function toggleIndels() {
   console.log("Toggling indel markers (" + Math.round(Date.now()/1000) + ")");
   state['show_indels'] = !state['show_indels'];
+  createCharts(state);
+}
+
+function toggleInsertionSizeWhiskers() {
+  console.log("Toggling insertion size whiskers (" + Math.round(Date.now()/1000) + ")");
+  state['show_insertion_size_whiskers'] = !state['show_insertion_size_whiskers'];
   createCharts(state);
 }
 
@@ -769,26 +866,17 @@ function toggleGeneIDColor(gene_id, color="#FF0000") {
 
 function addGeneIDColor(gene_id, color="#FF0000") {
   state['highlight-genes'][gene_id] = color;
-  var tbody_content =
-   '<tr id="picker_row_' + gene_id + '"> \
-      <td></td> \
-      <td> \
-        <div id="picker_' + gene_id + '" class="colorpicker" color="' + color + '" background-color="' + color + '" style="background-color: ' + color + '; margin-right:16px; margin-left:16px"></div> \
-      </td> \
-      <td>Gene ID: ' + gene_id + '</td> \
-    </tr>';
+  appendColorRow("Gene ID: " + gene_id, gene_id, color, prepend=true);
 
-  $('#tbody_function_colors').prepend(tbody_content);
-
-  $('#picker_' + gene_id).colpick({
+  $('.colorpicker').colpick({
       layout: 'hex',
       submit: 0,
       colorScheme: 'light',
       onChange: function(hsb, hex, rgb, el, bySetColor) {
           $(el).css('background-color', '#' + hex);
           $(el).attr('color', '#' + hex);
-
-          state['highlight-genes'][el.id.substring(7)] = '#' + hex;
+          let category = el.id.substring(7).replaceAll('_', ' ');
+          state['highlight-genes'][category] = '#' + hex;
           if (!bySetColor) $(el).val(hex);
       }
   }).keyup(function() {
@@ -807,7 +895,7 @@ function addGeneIDColor(gene_id, color="#FF0000") {
       .attr('viewBox', '-5 -5 10 10')
       .append('svg:path')
         .attr('d', 'M 0,0 m -5,-5 L 5,0 L -5,5 Z')
-        .attr('fill', $('#picker_' + gene_id).attr('color'));
+        .attr('fill', state['highlight-genes'][gene_id]);
 
   redrawArrows();
 }
@@ -826,14 +914,23 @@ function redrawArrows() {
   drawArrows(parseInt($('#brush_start').val()), parseInt($('#brush_end').val()), $('#gene_color_order').val(), gene_offset_y, Object.keys(state['highlight-genes']));
 }
 
-function resetArrowMarkers() {
-  info("Resetting arrow markers");
-  $('#contextSvgDefs').empty();
-
-  ["none"].concat(mcags).concat(Object.keys(state['highlight-genes'])).forEach(function(category){
-    contextSvg.select('#contextSvgDefs')
-        .append('svg:marker')
-        .attr('id', 'arrow_' + category)
+function defineArrowMarkers(fn_type, cags=null, noneMarker=true) {
+  if(!cags) cags = Object.keys(getCustomColorDict(fn_type));
+  if(noneMarker) cags = ["None"].concat(cags);
+  cags.forEach(category => {
+    if(category.indexOf(',') != -1) category = category.substr(0,category.indexOf(','));
+    if(category.indexOf(';') != -1) category = category.substr(0,category.indexOf(';'));
+    if(category.indexOf('!!!') != -1) category = category.substr(0,category.indexOf('!!!'));
+    let color;
+    if(fn_type) {
+      let prop = fn_type.toLowerCase() + '-colors';
+      color = state[prop][category] ? state[prop][category] : "#808080";
+    } else {
+      // highlighted gene id
+      color = state['highlight-genes'][category];
+    }
+    contextSvg.select('#contextSvgDefs').append('svg:marker')
+        .attr('id', 'arrow_' + getCleanCagCode(category) )
         .attr('markerHeight', 2)
         .attr('markerWidth', 2)
         .attr('orient', 'auto')
@@ -842,8 +939,16 @@ function resetArrowMarkers() {
         .attr('viewBox', '-5 -5 10 10')
         .append('svg:path')
           .attr('d', 'M 0,0 m -5,-5 L 5,0 L -5,5 Z')
-          .attr('fill', category != "none" ? $('#picker_' + category).attr('color') : "gray");
+          .attr('fill', color);
   });
+}
+
+function resetArrowMarkers() {
+  info("Resetting arrow markers");
+  $('#contextSvgDefs').empty();
+
+  defineArrowMarkers($('#gene_color_order').val());
+  defineArrowMarkers(null, cags=Object.keys(state['highlight-genes']), noneMarker=false);
 }
 
 /*
@@ -855,20 +960,10 @@ function resetArrowMarkers() {
 function resetFunctionColors(fn_colors=null) {
   info("Resetting functional annotation colors");
   if($('#gene_color_order') == null) return;
+  let prop = $('#gene_color_order').val().toLowerCase() + '-colors';
+  Object.assign(state[prop], fn_colors ? fn_colors : getCustomColorDict($('#gene_color_order')));
 
-  switch($('#gene_color_order').val()) {
-    case 'Source':
-      Object.assign(state['source-colors'], fn_colors ? fn_colors : default_source_colors);
-      break;
-    case 'COG':
-      Object.assign(state['cog-colors'], fn_colors ? fn_colors : default_COG_colors);
-      break;
-    case 'KEGG':
-      Object.assign(state['kegg-colors'], fn_colors ? fn_colors : default_KEGG_colors);
-      break;
-  }
-
-  generateFunctionColorTable(state[$('#gene_color_order').val().toLowerCase() + '-colors'],
+  generateFunctionColorTable(state[prop],
                              $('#gene_color_order').val(),
                              state['highlight-genes'],
                              show_cags_in_split);
@@ -1183,7 +1278,7 @@ function showSetMaxValuesDialog() {
         var layer_name = layers_ordered[i];
         var layer_index = layers.indexOf(layer_name);
 
-        if (!(state['layers'].hasOwnProperty(layer_name) && parseFloat(state['layers'][layer_name]['height']) == 0)) {
+        if (!(state['layers'].hasOwnProperty(layer_name) && (parseFloat(state['layers'][layer_name]['height']) == 0 || state['layers'][layer_name]['visible'] === false))) {
             var max_val
             var actual_max_val = GetMaxMin(coverage[layer_index])['Max'];
             if (has_max_coverage_values) {
@@ -1208,7 +1303,7 @@ function showSetMaxValuesDialog() {
                 <td style="text-align: center;"><div class="input-group">\
                     <input class="form-control input-sm" id="max_multiple" type="text" size="5" value="0"/> \
                         <span class="input-group-btn"> \
-                            <button type="button" class="btn btn-default btn-sm" onclick="$(\'.max-coverage-input\').val($(\'#max_multiple\').val());">Set</button> \
+                            <button type="button" class="btn btn-outline-primary btn-sm" onclick="$(\'.max-coverage-input\').val($(\'#max_multiple\').val());">Set</button> \
                         </span> \
                     </div> \
                 </td> \
@@ -1421,13 +1516,23 @@ function loadOrderingAdditionalData(order) {
     if (order.hasOwnProperty('additional')) {
         let orders_additional = order['additional'];
 
-        if (typeof orders_additional === 'string') {
-            orders_additional = JSON.parse(orders_additional);
+        try {
+            // Additional data may arrive as JSON, a JSON-encoded string, or double-encoded
+            while (typeof orders_additional === 'string') {
+                orders_additional = JSON.parse(orders_additional);
+            }
+        } catch (error) {
+            console.warn('Failed to parse additional order data', error, orders_additional);
+            orders_additional = {};
         }
 
-        if (orders_additional.hasOwnProperty('collapsedNodes')) {
+        if (orders_additional && orders_additional.hasOwnProperty('collapsedNodes')) {
             collapsedNodes = orders_additional['collapsedNodes'];
         }
+    }
+
+    if (typeof refreshCollapsedNodesTable === 'function') {
+        refreshCollapsedNodesTable();
     }
 }
 
@@ -1499,8 +1604,10 @@ function saveState()
 function processState(state_name, state) {
     // set color defaults
     if(!state['source-colors']) state['source-colors'] = default_source_colors;
-    if(!state['cog-colors']) state['cog-colors'] = default_COG_colors;
-    if(!state['kegg-colors']) state['kegg-colors'] = default_KEGG_colors;
+    for(fn of getFunctionalAnnotations()) {
+      let prop = fn.toLowerCase() + '-colors';
+      if(!state[prop]) state[prop] = getCustomColorDict(fn);
+    }
 
     if(JSON.parse(localStorage.state) && JSON.parse(localStorage.state)['gene-fn-db']) {
       state['gene-fn-db'] = JSON.parse(localStorage.state)['gene-fn-db'];
@@ -1510,7 +1617,6 @@ function processState(state_name, state) {
     $('#gene_color_order').val(state['gene-fn-db']);
 
     generateFunctionColorTable(state[state['gene-fn-db'].toLowerCase() + '-colors'], state['gene-fn-db'], highlight_genes=state['highlight-genes'], show_cags_in_split);
-    mcags = Object.keys(state[state['gene-fn-db'].toLowerCase() + '-colors']);
     this.state = state;
 
     if(!state['highlight-genes']) {
@@ -1519,26 +1625,15 @@ function processState(state_name, state) {
     if(!state['show_highlights']) state['show_highlights'] = true;
 
     // define arrow markers for highlighted gene ids
-    Object.keys(state['highlight-genes']).forEach(function(gene_id){
-      contextSvg.select('#contextSvgDefs')
-          .append('svg:marker')
-          .attr('id', 'arrow_' + gene_id)
-          .attr('markerHeight', 2)
-          .attr('markerWidth', 2)
-          .attr('orient', 'auto')
-          .attr('refX', 0)
-          .attr('refY', 0)
-          .attr('viewBox', '-5 -5 10 10')
-          .append('svg:path')
-            .attr('d', 'M 0,0 m -5,-5 L 5,0 L -5,5 Z')
-            .attr('fill', $('#picker_' + gene_id).attr('color'));
-    });
+    defineArrowMarkers(null, cags=Object.keys(state['highlight-genes']), noneMarker=false);
     redrawArrows();
 
     if(state['show_indels']) {
-      if(!state.hasOwnProperty('large-indel')) state['large-indel'] = 10;
-      if(!state.hasOwnProperty('min-indel-coverage')) state['large-indel'] = 0;
-      $('#largeIndelInput').val(20);
+      if(!state.hasOwnProperty('min-indel-coverage')) state['min-indel-coverage'] = 0;
+      if(!state.hasOwnProperty('show_insertion_size_whiskers')) state['show_insertion_size_whiskers'] = true;
+      if(!state.hasOwnProperty('min-insertion-length-whisker')) state['min-insertion-length-whisker'] = 50;
+      $('#toggle_insertion_size_whiskers_box').attr("checked", state['show_insertion_size_whiskers']);
+      $('#minInsertionLengthWhiskerInput').val(state['min-insertion-length-whisker']);
       //$('#minIndelInput').val(0);
     }
 
@@ -1580,7 +1675,8 @@ function serializeSettings() {
       });
     }
 
-    state['large-indel'] = $("#largeIndelInput").val();
+    state['show_insertion_size_whiskers'] = $("#toggle_insertion_size_whiskers_box").is(":checked");
+    state['min-insertion-length-whisker'] = $("#minInsertionLengthWhiskerInput").val();
     //state['min-indel-coverage'] = $("#minIndelInput").val();
 
     return state;
@@ -1590,6 +1686,8 @@ function createCharts(state){
     /* Adapted from Tyler Craft's Multiple area charts with D3.js article:
     http://tympanus.net/codrops/2012/08/29/multiple-area-charts-with-d3-js/  */
     $('#chart-container, #context-container, #highlight-boxes, #sample-titles').empty();
+    indel_sequences = {};
+    indel_sequence_counter = 0;
 
     if (state['current-view'] == "single"){
         // if we are working with a non-merged single profile, we need to do some ugly hacks here,
@@ -1600,8 +1698,18 @@ function createCharts(state){
         layers_ordered = layers;
         state['layers'][layers[0]] = state['layers']['length'];
     } else {
-        // this is the usual path for merged profiles:
-        layers_ordered = state['layer-order'].filter(function (value) { if (layers.indexOf(value)>-1) return true; return false; });
+        if (state && Array.isArray(state['layer-order'])) {
+            layers_ordered = state['layer-order'].filter(function (value) {
+                return layers.indexOf(value) > -1;
+            });
+        } else {
+            layers_ordered = [];
+        }
+    }
+
+    if (state && state['layers']) {
+    } else {
+        return;
     }
 
     visible_layers = 0;
@@ -1615,6 +1723,8 @@ function createCharts(state){
 
     var margin = {top: 20, right: 50, bottom: 150, left: 50};
     var width = VIEWER_WIDTH * .80;
+    chart_margin = margin;
+    chart_content_width = width;
     var chartHeight = 200;
     var height = ((chartHeight + 10) * visible_layers);
     curr_height = height + 10;
@@ -1681,7 +1791,7 @@ function createCharts(state){
     for(var i = 0; i < layersCount; i++){
         var layer_index = layers.indexOf(layers_ordered[i]);
 
-        if (parseFloat(state['layers'][layers_ordered[i]]['height']) == 0) {
+        if (parseFloat(state['layers'][layers_ordered[i]]['height']) == 0 || state['layers'][layers_ordered[i]]['visible'] === false) {
             continue;
         }
 
@@ -1735,56 +1845,26 @@ function createCharts(state){
        .attr("fill-opacity", "0.2")
        .attr('transform', 'translate(50, 10)');
 
-    // Define arrow markers
-    if(cog_annotated) {
-      ["none"].concat(Object.keys(COG_categories)).forEach(function(category){
-        defs.append('svg:marker')
-            .attr('id', 'arrow_' + category )
-            .attr('markerHeight', 2)
-            .attr('markerWidth', 2)
-            .attr('orient', 'auto')
-            .attr('refX', 0)
-            .attr('refY', 0)
-            .attr('viewBox', '-5 -5 10 10')
-            .append('svg:path')
-              .attr('d', 'M 0,0 m -5,-5 L 5,0 L -5,5 Z')
-              .attr('fill', category != "none" ? $('#picker_' + category).attr('background-color') : "gray");
-      });
+
+    for(fn of getFunctionalAnnotations()) {
+      defineArrowMarkers(fn);
     }
-    if(kegg_annotated) {
-      ["none"].concat(Object.keys(KEGG_categories)).forEach(function(category){
-        defs.append('svg:marker')
-            .attr('id', 'arrow_' + category )
-            .attr('markerHeight', 2)
-            .attr('markerWidth', 2)
-            .attr('orient', 'auto')
-            .attr('refX', 0)
-            .attr('refY', 0)
-            .attr('viewBox', '-5 -5 10 10')
-            .append('svg:path')
-              .attr('d', 'M 0,0 m -5,-5 L 5,0 L -5,5 Z')
-              .attr('fill', category != "none" ? $('#picker_' + category).attr('background-color') : "gray");
-      });
-    }
-    ["none"].concat(Object.keys(default_source_colors)).concat(Object.keys(state['highlight-genes'])).forEach(function(category){
-      defs.append('svg:marker')
-          .attr('id', 'arrow_' + category )
-          .attr('markerHeight', 2)
-          .attr('markerWidth', 2)
-          .attr('orient', 'auto')
-          .attr('refX', 0)
-          .attr('refY', 0)
-          .attr('viewBox', '-5 -5 10 10')
-          .append('svg:path')
-            .attr('d', 'M 0,0 m -5,-5 L 5,0 L -5,5 Z')
-            .attr('fill', category != "none" ? $('#picker_' + category).attr('color') : "gray");
-    });
+    defineArrowMarkers("Source");
+    defineArrowMarkers(null, cags=Object.keys(state['highlight-genes']), noneMarker=false);
 
     $('#context-container').css("width", (width + 150) + "px");
 
     /* Context down below */
-    var contextXScale = d3.scale.linear().range([0, contextWidth]).domain(charts[0].xScale.domain());
-
+    try {
+      var contextXScale = d3.scale.linear().range([0, contextWidth]).domain(charts[0].xScale.domain());
+    } catch (e) {
+      if (e instanceof TypeError) {
+        toastr.error("The height of all your read recruitment items are zero - anvio cant draw a split with this! Please add some height to one of your read recruitment item!", "",
+        { 'timeOut': '0', 'extendedTimeOut': '0' });
+      } else {
+        throw e;
+      }
+    }
     var contextAxis = d3.svg.axis()
                 .scale(contextXScale)
                 .tickSize(contextHeight);
@@ -1883,6 +1963,44 @@ function Chart(options){
     var localName = this.name;
     var num_data_points = this.variability_a.length;
 
+    var left_redirect = '<a class="split-page-icon" onclick="localStorage.state = JSON.stringify(state);" href="' + generate_inspect_link({'type': inspect_mode, 'item_name': previous_contig_name, 'show_snvs': state['snvs_enabled']}) + "#" + this.name.toLowerCase() + '"> << </a>';
+    var right_redirect = '<a class="split-page-icon" onclick="localStorage.state = JSON.stringify(state);" href="' + generate_inspect_link({'type': inspect_mode, 'item_name': next_contig_name, 'show_snvs': state['snvs_enabled']}) + "#" + this.name.toLowerCase() +'"> >> </a>';
+
+    $(document).ready(function() {
+      scrollToTargetWithDelay();
+    });
+
+    // Function to scroll to the target element specified in the URL hash with a delay
+    function scrollToTargetWithDelay() {
+      // Delay for 500ms to ensure the DOM is fully loaded
+      setTimeout(scrollToTarget, 500);
+    }
+
+    // Function to scroll to the target element specified in the URL hash
+    function scrollToTarget() {
+      var targetId = window.location.hash.substring(1);
+      var targetElement = document.getElementById(targetId);
+      if (targetElement) {
+        $('html, body').animate({ scrollTop: $(targetElement).offset().top }, 'slow');
+      } else {
+        // Use MutationObserver to observe changes in the DOM
+        var observer = new MutationObserver(function(mutations) {
+          mutations.forEach(function(mutation) {
+            if (mutation.type === 'childList') {
+              var newTargetElement = document.getElementById(targetId);
+              if (newTargetElement) {
+                $('html, body').animate({ scrollTop: $(newTargetElement).offset().top }, 500);
+                observer.disconnect(); // Stop observing once the target element is found
+              }
+            }
+          });
+        });
+
+        // Start observing the body for changes
+        observer.observe(document.body, { childList: true, subtree: true });
+      }
+    }
+
     this.xScale = d3.scale.linear()
                             .range([0, this.width])
                             .domain([0, this.coverage.length]);
@@ -1924,9 +2042,12 @@ function Chart(options){
 
     var xS = this.xScale;
     var yS = this.yScale;
+    var chart_width = this.width;
     var ySL_SNV = state['snv_scale_bottom'] ?  this.yScaleLine : yScaleLineReverse;
     var ySL_indel = state['snv_scale_bottom'] ? yScaleLineReverse : this.yScaleLine;
+    var ySL_axis = (state['show_indels'] && !state['show_snvs']) ? ySL_indel : (state['snv_scale_dir_up'] ? this.yScaleLine : yScaleLineReverse);
     var yGC = this.yScaleGC;
+    this.ySL_indel = ySL_indel;
 
     this.area = d3.svg.area()
                             .x(function(d, i) { return xS(1+i); })
@@ -1966,12 +2087,18 @@ function Chart(options){
                         .attr('class',this.name.toLowerCase())
                         .attr("transform", "translate(" + this.margin.left + "," + (this.margin.top + (this.height * this.id) + (10 * this.id)) + ")");
 
+    this.insertionWhiskerContainer = this.snv_svg.append("g")
+                              .attr('class',this.name.toLowerCase())
+                              .attr("transform", "translate(" + this.margin.left + "," + (this.margin.top + (this.height * this.id) + (10 * this.id)) + ")");
+
     this.textContainerIndels = this.snv_svg.append("g")
                               .attr('class',this.name.toLowerCase())
                               .attr("transform", "translate(" + this.margin.left + "," + (this.margin.top + (this.height * this.id) + (10 * this.id)) + ")");
 
     this.sampleTextContainer = this.samples_svg.append("g")
                               .attr('class',this.name.toLowerCase())
+                              .attr('id', this.name.toLowerCase())
+                              .attr("xmlns", "http://www.w3.org/2000/svg")
                               .attr("transform", "translate(" + this.margin.left + "," + (this.margin.top + (this.height * this.id) + (10 * this.id)) + ")");
 
     this.gcContainer   = this.svg.append("g")
@@ -2091,21 +2218,7 @@ function Chart(options){
         if(this.indel_coverage[obj.value['pos']] != 0) {
           this.indel_coverage[obj.value['pos']] += (obj.value['count']/obj.value['coverage']);
 
-          var new_table = '<span class="popover-close-button" onclick="$(this).closest(\'.popover\').popover(\'hide\');"></span> \
-                  <h3>' + ((obj.value['type'] == 'INS') ? 'Insertion' : 'Deletion') + '</h3> \
-                  <table class="table table-striped" style="width: 100%; text-align: center; font-size: 12px;"> \
-                      <tr><td>Position in split</td><td>' + obj.value['pos'] +'</td></tr> \
-                      <tr><td>Position in contig</td><td>' + obj.value['pos_in_contig'] +'</td></tr> \
-                      <tr><td>Reference</td><td>' + obj.value['reference'] +'</td></tr> \
-                      <tr><td>Sequence</td><td>' + obj.value['sequence'] +'</td></tr> \
-                      <tr><td>Type</td><td>' + ((obj.value['type'] == 'INS') ? 'Insertion' : 'Deletion') +'</td></tr> \
-                      <tr><td>Length</td><td>' + obj.value['length'] +'</td></tr> \
-                      <tr><td>Count</td><td>' + obj.value['count'] +'</td></tr> \
-                      <tr><td>Corresponding gene call</td><td>' + ((obj.value['corresponding_gene_call'] == -1) ? 'No gene or in partial gene': obj.value['corresponding_gene_call']) +'</td></tr> \
-                      <tr><td>Codon order in gene</td><td>' + ((obj.value['codon_order_in_gene'] == -1) ? 'No gene or in noncoding gene': obj.value['codon_order_in_gene']) +'</td></tr> \
-                      <tr><td>Base position in codon</td><td>' + ((obj.value['base_pos_in_codon'] == 0) ? 'No gene or in noncoding gene': obj.value['base_pos_in_codon']) +'</td></tr> \
-                      <tr><td>Coverage</td><td>' + obj.value['coverage'] +'</td></tr> \
-                  </table>';
+          var new_table = get_indel_popover_html(obj.value);
 
           if(mult_indels[obj.value['pos']]) {
             mult_indels[obj.value['pos']][0]++;
@@ -2114,21 +2227,7 @@ function Chart(options){
           } else {
             var initialKey = Object.keys(this.indels).find(key => this.indels[key]['pos'] === obj.value['pos']);
             var init_indel = this.indels[initialKey];
-            init_table = '<span class="popover-close-button" onclick="$(this).closest(\'.popover\').popover(\'hide\');"></span> \
-                    <h3>' + ((init_indel['type'] == 'INS') ? 'Insertion' : 'Deletion') + '</h3> \
-                    <table class="table table-striped" style="width: 100%; text-align: center; font-size: 12px;"> \
-                        <tr><td>Position in split</td><td>' + init_indel['pos'] +'</td></tr> \
-                        <tr><td>Position in contig</td><td>' + init_indel['pos_in_contig'] +'</td></tr> \
-                        <tr><td>Reference</td><td>' + init_indel['reference'] +'</td></tr> \
-                        <tr><td>Sequence</td><td>' + init_indel['sequence'] +'</td></tr> \
-                        <tr><td>Type</td><td>' + ((init_indel['type'] == 'INS') ? 'Insertion' : 'Deletion') +'</td></tr> \
-                        <tr><td>Length</td><td>' + init_indel['length'] +'</td></tr> \
-                        <tr><td>Count</td><td>' + init_indel['count'] +'</td></tr> \
-                        <tr><td>Corresponding gene call</td><td>' + ((init_indel['corresponding_gene_call'] == -1) ? 'No gene or in partial gene': init_indel['corresponding_gene_call']) +'</td></tr> \
-                        <tr><td>Codon order in gene</td><td>' + ((init_indel['codon_order_in_gene'] == -1) ? 'No gene or in noncoding gene': init_indel['codon_order_in_gene']) +'</td></tr> \
-                        <tr><td>Base position in codon</td><td>' + ((init_indel['base_pos_in_codon'] == 0) ? 'No gene or in noncoding gene': init_indel['base_pos_in_codon']) +'</td></tr> \
-                        <tr><td>Coverage</td><td>' + init_indel['coverage'] +'</td></tr> \
-                    </table>';
+            init_table = get_indel_popover_html(init_indel);
 
             mult_indels[obj.value['pos']] = [];
             mult_indels[obj.value['pos']][0] = 2;
@@ -2145,12 +2244,44 @@ function Chart(options){
         this.indel_coverage[pos] = this.indel_coverage[pos] / mult_indels[pos][0];
       }
 
-      this.lineContainer.append("path")
-          .data([this.indel_coverage])
-          .attr("class", "reverseLine")
-          .attr("name", "indel_1")
-          .style("fill", '#800080')
-          .attr("d", this.line);
+      var indel_stems = d3.entries(this.indels);
+
+      this.insertionWhiskerContainer.selectAll(".insertion_size_whisker_stem")
+                                .data(indel_stems)
+                                .enter()
+                                .append("line")
+                                .attr("class", "insertion_size_whisker_stem")
+                                .attr("x1", function (d) { return xS(0.5+d.value['pos']); })
+                                .attr("x2", function (d) { return xS(0.5+d.value['pos']); })
+                                .attr("y1", function (d) { return ySL_indel(0); })
+                                .attr("y2", function (d) { return ySL_indel(Math.min(d.value['count']/d.value['coverage'], 1)); })
+                                .attr("stroke", "#4b0055")
+                                .attr("stroke-width", "1")
+                                .attr("stroke-opacity", "0.85")
+                                .attr("pointer-events", "none");
+
+      if(state['show_insertion_size_whiskers']) {
+        var min_insertion_length_whisker = parseInt(state['min-insertion-length-whisker']);
+        if(isNaN(min_insertion_length_whisker) || min_insertion_length_whisker < 0) min_insertion_length_whisker = 50;
+
+        var insertion_size_whiskers = d3.entries(this.indels).filter(function(d) {
+          return d.value['type'] == 'INS' && d.value['length'] >= min_insertion_length_whisker;
+        });
+
+        this.insertionWhiskerContainer.selectAll(".insertion_size_whisker_cap")
+                                  .data(insertion_size_whiskers)
+                                  .enter()
+                                  .append("line")
+                                  .attr("class", "insertion_size_whisker_cap")
+                                  .attr("x1", function (d) { return Math.max(0, Math.min(chart_width, xS(0.5+d.value['pos']-(d.value['length']/2)))); })
+                                  .attr("x2", function (d) { return Math.max(0, Math.min(chart_width, xS(0.5+d.value['pos']+(d.value['length']/2)))); })
+                                  .attr("y1", function (d) { return ySL_indel(Math.min(d.value['count']/d.value['coverage'], 1)); })
+                                  .attr("y2", function (d) { return ySL_indel(Math.min(d.value['count']/d.value['coverage'], 1)); })
+                                  .attr("stroke", "#4b0055")
+                                  .attr("stroke-width", "1")
+                                  .attr("stroke-opacity", "0.85")
+                                  .attr("pointer-events", "none");
+      }
 
       // add text to text container based on type, and data-content based on other variables
       info("Drawing indel markers");
@@ -2164,27 +2295,13 @@ function Chart(options){
                               .attr("y", function (d) { return ySL_indel(0); })
                               .attr("font-size", "14px")
                               .attr("style", "cursor:pointer;")
-                              .attr("fill", function(d) { return (((d.value['pos'] in mult_indels ? mult_indels[d.value['pos']][2] : d.value['length']) > state['large-indel']) ? 'red' : '#CCCC00'); })
+                              .attr("fill", "#CCCC00")
                               .attr('data-content', function(d) {
                                   if(d.value['pos'] in mult_indels) {
                                     return mult_indels[d.value['pos']][1];
                                   }
 
-                                  return '<span class="popover-close-button" onclick="$(this).closest(\'.popover\').popover(\'hide\');"></span> \
-                                          <h3>' + ((d.value['type'] == 'INS') ? 'Insertion' : 'Deletion') + '</h3> \
-                                          <table class="table table-striped" style="width: 100%; text-align: center; font-size: 12px;"> \
-                                              <tr><td>Position in split</td><td>' + d.value['pos'] +'</td></tr> \
-                                              <tr><td>Position in contig</td><td>' + d.value['pos_in_contig'] +'</td></tr> \
-                                              <tr><td>Reference</td><td>' + d.value['reference'] +'</td></tr> \
-                                              <tr><td>Sequence</td><td>' + d.value['sequence'] +'</td></tr> \
-                                              <tr><td>Type</td><td>' + ((d.value['type'] == 'INS') ? 'Insertion' : 'Deletion') +'</td></tr> \
-                                              <tr><td>Length</td><td>' + d.value['length'] +'</td></tr> \
-                                              <tr><td>Count</td><td>' + d.value['count'] +'</td></tr> \
-                                              <tr><td>Corresponding gene call</td><td>' + ((d.value['corresponding_gene_call'] == -1) ? 'No gene or in partial gene': d.value['corresponding_gene_call']) +'</td></tr> \
-                                              <tr><td>Codon order in gene</td><td>' + ((d.value['codon_order_in_gene'] == -1) ? 'No gene or in noncoding gene': d.value['codon_order_in_gene']) +'</td></tr> \
-                                              <tr><td>Base position in codon</td><td>' + ((d.value['base_pos_in_codon'] == 0) ? 'No gene or in noncoding gene': d.value['base_pos_in_codon']) +'</td></tr> \
-                                              <tr><td>Coverage</td><td>' + d.value['coverage'] +'</td></tr> \
-                                          </table>';
+                                  return get_indel_popover_html(d.value);
                               })
                               .attr('data-toggle', 'popover')
                               .text(function (d) {
@@ -2206,7 +2323,7 @@ function Chart(options){
 
 
     this.yAxis = d3.svg.axis().scale(this.yScale).orient("left").ticks(5);
-    this.yAxisLine = d3.svg.axis().scale(state['snv_scale_dir_up'] ? this.yScaleLine : yScaleLineReverse).orient("right").ticks(5);
+    this.yAxisLine = d3.svg.axis().scale(ySL_axis).orient("right").ticks(5);
 
     this.chartContainer.append("g")
                    .attr("class", "y axis noselect")
@@ -2223,21 +2340,31 @@ function Chart(options){
     this.sampleTextContainer.append("text")
                    .attr("class","sample-title")
                    .attr("transform", "translate(0,20)")
-                   .text(this.name);
-
+                   .html(left_redirect + this.name + right_redirect);
 }
 
 Chart.prototype.showOnly = function(b){
     this.xScale.domain(b); var xS = this.xScale;
+    var chart_width = this.width;
+    var ySL_indel = this.ySL_indel;
     this.chartContainer.selectAll("path").data([this.coverage]).attr("d", this.area);
     this.gcContainer.selectAll("path").data([this.gc_content]).attr("d", this.gc_line);
     this.lineContainer.select("[name=outside_gene]").data([this.variability_a]).attr("d", this.reverseLine);
     this.lineContainer.select("[name=first_pos]").data([this.variability_b]).attr("d", this.reverseLine);
     this.lineContainer.select("[name=second_pos]").data([this.variability_c]).attr("d", this.reverseLine);
     this.lineContainer.select("[name=third_pos]").data([this.variability_d]).attr("d", this.reverseLine);
-    if(indels_enabled) this.lineContainer.select("[name=indel_1]").data([this.indel_coverage]).attr("d", this.line);
     this.textContainer.selectAll(".SNV_text").data(d3.entries(this.competing_nucleotides)).attr("x", function (d) { return xS(0.5+parseInt(d.key)); });
     this.textContainerIndels.selectAll(".indels_text").data(d3.entries(this.indels)).attr("x", function (d) { return xS(0.5+d.value['pos']); });
+    this.insertionWhiskerContainer.selectAll(".insertion_size_whisker_stem")
+                                  .attr("x1", function (d) { return xS(0.5+d.value['pos']); })
+                                  .attr("x2", function (d) { return xS(0.5+d.value['pos']); })
+                                  .attr("y1", function (d) { return ySL_indel(0); })
+                                  .attr("y2", function (d) { return ySL_indel(Math.min(d.value['count']/d.value['coverage'], 1)); });
+    this.insertionWhiskerContainer.selectAll(".insertion_size_whisker_cap")
+                                  .attr("x1", function (d) { return Math.max(0, Math.min(chart_width, xS(0.5+d.value['pos']-(d.value['length']/2)))); })
+                                  .attr("x2", function (d) { return Math.max(0, Math.min(chart_width, xS(0.5+d.value['pos']+(d.value['length']/2)))); })
+                                  .attr("y1", function (d) { return ySL_indel(Math.min(d.value['count']/d.value['coverage'], 1)); })
+                                  .attr("y2", function (d) { return ySL_indel(Math.min(d.value['count']/d.value['coverage'], 1)); });
 
     let numNucl = $('#brush_end').val()-$('#brush_start').val();
     let mk_font_size = 2000/numNucl;
@@ -2247,4 +2374,184 @@ Chart.prototype.showOnly = function(b){
     this.textContainerIndels.selectAll(".indels_text").data(d3.entries(this.indels)).attr("font-size", 2*mk_font_size+"px");
 
     this.chartContainer.select(".x.axis.top").call(this.xAxisTop);
+}
+
+function exportInspectSvg() {
+    window.URL = (window.URL || window.webkitURL);
+
+    var prefix = {
+        xmlns: "http://www.w3.org/2000/xmlns/",
+        xlink: "http://www.w3.org/1999/xlink",
+        svg:   "http://www.w3.org/2000/svg"
+    };
+
+    var chartSvgEl = document.querySelector('#chart-container svg');
+    if (!chartSvgEl) {
+        toastr.error('Nothing to export — the chart has not been drawn yet.');
+        return;
+    }
+
+    var chartW = parseFloat(chartSvgEl.getAttribute('width'));
+
+    // getBBox() gives the tight bounding box of rendered content, excluding the large
+    // bottom margin reserved for axis labels. This prevents excess whitespace in the
+    // export when some sample layers are hidden.
+    var contentBox = chartSvgEl.getBBox();
+    var contentBottom = contentBox.y + contentBox.height;
+
+    var contextSvgEl = document.querySelector('#context-container svg');
+    var contextH = contextSvgEl ? parseFloat(contextSvgEl.getAttribute('height')) : 0;
+
+    var titleHeight = 50;
+    var totalH = titleHeight + contentBottom + contextH;
+
+    var merged = document.createElementNS(prefix.svg, 'svg');
+    merged.setAttributeNS(prefix.xmlns, "xmlns",       prefix.svg);
+    merged.setAttributeNS(prefix.xmlns, "xmlns:xlink", prefix.xlink);
+    merged.setAttribute('width', chartW);
+    merged.setAttribute('height', totalH);
+    merged.setAttribute('viewBox', '0 0 ' + chartW + ' ' + totalH);
+
+    var bg = document.createElementNS(prefix.svg, 'rect');
+    bg.setAttribute('width', chartW);
+    bg.setAttribute('height', totalH);
+    bg.setAttribute('fill', 'white');
+    merged.appendChild(bg);
+
+    // Inline the CSS rules that govern axis rendering. Without these, axis paths
+    // get fill:black (looking thick). Brush rects are handled via explicit attributes
+    // below (after appendLayer) so we don't rely on CSS for their fill/visibility.
+    var defs = document.createElementNS(prefix.svg, 'defs');
+    var style = document.createElementNS(prefix.svg, 'style');
+    style.setAttribute('type', 'text/css');
+    style.textContent = [
+        '.axis path, .axis line { fill: none; stroke: #aaa; shape-rendering: crispEdges; }',
+        'g.context g.axis path { stroke-opacity: 0; }',
+        'g.context g.axis line { stroke-opacity: .5; }',
+    ].join(' ');
+    defs.appendChild(style);
+
+    // Clip path for the chart data area. When the user has zoomed in with the brush,
+    // D3 remaps data outside the visible range to x coordinates that fall outside the
+    // axis boundaries. Without a clipPath the paths overflow the chart frame in the
+    // exported SVG.
+    //
+    // The clip is applied to individual data path elements (path.chart, path.line,
+    // SNV markers) rather than to the whole layer group. This is important because
+    // the y-axis groups live in the same layer group but at x positions outside the
+    // data column — clipping the group would clip the axes too.
+    //
+    // Because each data path element sits inside a chartContainer group that is
+    // already translated by margin.left in x, the clip rect uses x=0 (not
+    // x=margin.left). When SVG evaluates the clip, x=0 in the clip path definition
+    // resolves to x=margin.left in the merged SVG coordinate system — exactly the
+    // left edge of the data column.
+    var clipPath = document.createElementNS(prefix.svg, 'clipPath');
+    clipPath.setAttribute('id', 'inspect-chart-clip');
+    var clipRect = document.createElementNS(prefix.svg, 'rect');
+    clipRect.setAttribute('x', 0);
+    clipRect.setAttribute('y', -9999);
+    clipRect.setAttribute('width', chart_content_width || (chartW - 100));
+    clipRect.setAttribute('height', 99999);
+    clipPath.appendChild(clipRect);
+    defs.appendChild(clipPath);
+
+    merged.appendChild(defs);
+
+    // Title matching the inspect page header: bold split name + " detailed"
+    var title = document.createElementNS(prefix.svg, 'text');
+    title.setAttribute('x', chartW / 2);
+    title.setAttribute('y', '35');
+    title.setAttribute('text-anchor', 'middle');
+    title.setAttribute('font-family', 'Roboto, Helvetica, Arial, sans-serif');
+    title.setAttribute('font-size', '30px');
+    title.setAttribute('font-weight', '300');
+    title.setAttribute('fill', '#666');
+    var boldSpan = document.createElementNS(prefix.svg, 'tspan');
+    boldSpan.setAttribute('font-weight', '700');
+    boldSpan.textContent = page_header;
+    title.appendChild(boldSpan);
+    var restSpan = document.createElementNS(prefix.svg, 'tspan');
+    restSpan.textContent = ' detailed';
+    title.appendChild(restSpan);
+    merged.appendChild(title);
+
+    function appendLayer(svgEl, offsetX, offsetY, opts) {
+        if (!svgEl) return;
+        var g = document.createElementNS(prefix.svg, 'g');
+        g.setAttribute('transform', 'translate(' + offsetX + ',' + offsetY + ')');
+        var clone = svgEl.cloneNode(true);
+        // remove elements that we don't want in the exported SVG
+        if (opts && opts.strip) {
+            opts.strip.forEach(function(sel) {
+                [].forEach.call(clone.querySelectorAll(sel), function(el) {
+                    el.parentNode.removeChild(el);
+                });
+            });
+        }
+        // clip some elements (for instance, can pass the coverage chart here to keep only visible parts of it when zoomed)
+        if (opts && opts.clipElements) {
+            opts.clipElements.forEach(function(sel) {
+                [].forEach.call(clone.querySelectorAll(sel), function(el) {
+                    el.setAttribute('clip-path', 'url(#inspect-chart-clip)');
+                });
+            });
+        }
+        while (clone.firstChild) {
+            g.appendChild(clone.firstChild);
+        }
+        merged.appendChild(g);
+    }
+
+    // Clip is applied to specific data path elements only, not to the whole layer group.
+    // This keeps the y-axis groups (which live outside the data column in x) unclipped.
+    // Sample titles sit in the left margin and must not be clipped.
+    // The context layer (gene arrows) is already filtered to the visible range by
+    // drawArrows() and does not need clipping.
+    appendLayer(chartSvgEl, 0, titleHeight, {clipElements: ['path.chart', 'path.line']});
+    appendLayer(document.querySelector('#highlight-boxes svg'), 0, titleHeight);
+    appendLayer(document.querySelector('#SNV-boxes svg'), 0, titleHeight, {clipElements: ['.SNV_text', '.indels_text', '.insertion_size_whisker_stem', '.insertion_size_whisker_cap']});
+    appendLayer(document.querySelector('#sample-titles svg'), 0, titleHeight);
+    appendLayer(contextSvgEl, 0, titleHeight + contentBottom);
+
+    // Brush rects: D3 sets inline styles (visibility:hidden on .background, cursor on both)
+    // that prevent correct rendering in standalone SVG viewers. Here we explicitly set the
+    // style so every viewer renders them without needing CSS or opacity compositing.
+    // .background → light grey: composited equivalent of rgba(0,0,0,0.1) over white,
+    //              which is what the live-page CSS actually renders (the lavender rule is
+    //              overridden by a more-specific grey rule in charts.css).
+    // .extent    → slightly darker grey with a stroke border; composited equivalent of
+    //              rgba(0,0,0,0.125) over the background. Shows the zoomed region when
+    //              the user has made a selection.
+    [].forEach.call(merged.querySelectorAll('.brush rect.background'), function(rect) {
+        rect.style.removeProperty('visibility');
+        rect.style.removeProperty('cursor');
+        rect.setAttribute('fill', 'rgb(230,230,230)');
+        // g.x.brush has no transform, so moving rect.background to the first child of the
+        // parent context group keeps it at the same position but paints it before the axis,
+        // letting tick marks render on top of the background rather than behind it.
+        var contextGroup = rect.parentNode.parentNode;
+        contextGroup.insertBefore(rect, contextGroup.firstChild);
+    });
+    [].forEach.call(merged.querySelectorAll('.brush rect.extent'), function(rect) {
+        rect.style.removeProperty('cursor');
+        rect.setAttribute('fill', 'rgb(201,201,201)');
+        rect.setAttribute('stroke', 'rgb(130,130,130)');
+        rect.setAttribute('stroke-width', '1');
+    });
+
+    var doctype = '<?xml version="1.0" standalone="no"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">';
+    var svgStr = doctype + (new XMLSerializer()).serializeToString(merged);
+
+    var filename = (page_header || 'inspect').replace(/[^a-z0-9]/gi, '_') + '.svg';
+    var url = window.URL.createObjectURL(new Blob([svgStr], { "type": "text\/xml" }));
+    var a = document.createElement("a");
+    document.body.appendChild(a);
+    a.setAttribute("download", filename);
+    a.setAttribute("href", url);
+    a.style["display"] = "none";
+    a.click();
+    document.body.removeChild(a);
+
+    setTimeout(function() { window.URL.revokeObjectURL(url); }, 10);
 }

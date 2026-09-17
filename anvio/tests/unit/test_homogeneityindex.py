@@ -1,4 +1,3 @@
-# -*- coding: utf-8
 # pylint: disable=line-too-long
 """
     Unit tests for the HomogeneityCalculator class.
@@ -9,8 +8,7 @@ import unittest
 import anvio
 import anvio.homogeneityindex as homogeneityindex
 
-__author__ = "Developers of anvi'o (see AUTHORS.txt)"
-__copyright__ = "Copyleft 2015-2019, the Meren Lab (http://merenlab.org/)"
+__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -200,9 +198,9 @@ class ComputeGeometrixIndexTestCase(unittest.TestCase):
 
         self.calculator = homogeneityindex.HomogeneityCalculator(quick_homogeneity=False)
         
-        # For the geometric homogeneity index.  This looks like a lot, but it is good to double check that the 
-        # by-hand calculation matches the code, and to list it out explicitly so it is clearer how the algorithm 
-        # works. 
+        # For the geometric homogeneity index.  This looks like a lot, but it is good to double check that the
+        # by-hand calculation matches the code, and to list it out explicitly so it is clearer how the algorithm
+        # works.
         num_seqs = len(self.gene_sequences)
         num_aln_cols = len(self.gene_sequences[0])
 

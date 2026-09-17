@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-# -*- coding: utf-8
 
 import os
 import sys
@@ -77,7 +76,7 @@ def migrate(db_path):
         entries = []
         for sample_name in sample_names_in_db:
             for split_name in split_names_in_db:
-                entries.append((split_name, sample_name, convert_numpy_array_to_binary_blob(fp['/data/coverages/%s/%s' % (split_name, sample_name)].value),))
+                entries.append((split_name, sample_name, convert_numpy_array_to_binary_blob(fp['/data/coverages/%s/%s' % (split_name, sample_name)][()]),))
 
             counter += 1
             progress.update('sample %d of %d ...' % (counter, total))
@@ -107,13 +106,13 @@ def migrate(db_path):
 
     if fully_upgraded:
         run.info_single("Your profile db is now version %s. Anvi'o just created a new, up-to-date auxiliary data file (which ends with "
-                        "extension .db), and deleted the old one (the one that ended with the extension .h5))" \
+                        "extension .db), and deleted the old one (the one that ended with the extension .h5))"
                                                             % next_version, nl_after=1, nl_before=1, mc='green')
     else:
         run.info_single("Your profile db is now version %s. BUT THERE WAS THIS: the actual purpose of this script was to upgrade your "
                         "AUXILIARY-DATA.h5 file, but it was not where it was supposed to be. Anvi'o upgraded your profile.db alone, "
                         "but as a consequence you will not be able to use its auxiliary data with this profile database. If you care "
-                        "about it, you should find the old profile database, and upgrade it along with its auxiliary data" \
+                        "about it, you should find the old profile database, and upgrade it along with its auxiliary data"
                                                             % next_version, nl_after=1, nl_before=1, mc='green')
 
 
