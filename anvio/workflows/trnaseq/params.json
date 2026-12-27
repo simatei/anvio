@@ -37,7 +37,6 @@
             "--left-indel-buffer":              {"type": "int",   "default": 3},
             "--right-indel-buffer":             {"type": "int",   "default": 3},
             "--skip-fasta-check":               {"type": "bool",  "default": true},
-            "--alignment-target-chunk-size":    {"type": "int",   "default": 25000},
             "--profiling-chunk-size":           {"type": "int",   "default": 100000}
         },
         "anvi_merge_trnaseq": {
@@ -61,6 +60,7 @@
             "run":                        {"type": "bool",  "default": true},
             "--trna-taxonomy-data-dir":   {"type": "str",   "default": null},
             "--min-percent-identity":     {"type": "int",   "default": 90},
+            "--min-alignment-fraction":   {"type": "float", "default": 0.9},
             "--max-num-target-sequences": {"type": "int",   "default": 100},
             "--num-parallel-processes":   {"type": "int",   "default": 1},
             "--write-buffer-size":        {"type": "int",   "default": 5000}

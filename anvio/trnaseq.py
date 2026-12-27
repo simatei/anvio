@@ -74,8 +74,9 @@ Nf: N with full profile
 Nc: N with truncated profile
 Nb: N with subs but not indels
 Nqf: Nf with full profile but no subs (only important as queries in finding indels)
-Nq: Nqf or Nc queried against Nb targets to find indels
-Ni: N with indels and optionally subs
+Nq: Nqf, Nc, or Nb of another M queried against Nb targets to find indels
+Ni: N with indels and optionally subs, or without indels if it fits M at least as well that way
+Nu: N that is not part of M, unlike Nb and Ni (only used in `anvi-merge-trnaseq`)
 
 T: Trimmed seq
 --------------
@@ -83,7 +84,7 @@ Tp: T with profile
 Tf: T with full profile
 Tc: T with truncated profile
 Tm: Mapped T
-Ti: T that is part of Ni (Ti does not necessarily contain indels, though Ni does)
+Ti: T that is part of Ni (Ti does not necessarily contain indels, even if Ni does)
 Tip: Ti derived from Tp
 Tim: Ti derived from Tm
 
@@ -95,15 +96,14 @@ Uc: U with truncated profile
 Uf: U with full profile
 Us: U with full profile transferred from another Uf
 Um: Mapped U
-Ui: U that is part of Ti and Ni (Ui does not necessarily contain indels, though Ni does)
+Ui: U that is part of Ti and Ni (Ui does not necessarily contain indels, even if Ni does)
 Uif: Ui derived from Uf
 Uim: Ui derived from Um
 """
 
-import gc
 import os
+import re
 import sys
-import math
 import time
 import queue
 import shutil
@@ -121,13 +121,17 @@ import matplotlib.pyplot as plt
 #
 import multiprocess as multiprocessing
 
+from numba import jit
 from hashlib import sha1
-from itertools import chain
 from functools import partial
+from typing import NamedTuple
 from bisect import bisect_left
+from operator import itemgetter
+from statistics import multimode
+from itertools import chain, groupby
 from matplotlib.gridspec import GridSpec
 from matplotlib.ticker import MaxNLocator
-from collections import defaultdict, deque, OrderedDict
+from collections import ChainMap, defaultdict, OrderedDict
 
 import anvio
 import anvio.dbops as dbops
@@ -145,13 +149,12 @@ import anvio.auxiliarydataops as auxiliarydataops
 from anvio.dbinfo import DBInfo
 from anvio.errors import ConfigError
 from anvio.sequence import Dereplicator
-from anvio.drivers.vmatch import Vmatch
 from anvio.agglomeration import Agglomerator
 from anvio.tables.views import TablesForViews
 from anvio.tables.miscdata import TableForLayerOrders
 
 
-__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
+__copyright__ = "Copyleft 2015-2026, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -168,9 +171,6 @@ UNAMBIG_NTS = ('A', 'C', 'G', 'T')
 UNAMBIG_NTS_LIST = list(UNAMBIG_NTS)
 NT_INT_DICT = {nt: i for i, nt in enumerate(UNAMBIG_NTS, start=1)}
 INT_NT_DICT = {i: nt for i, nt in enumerate(UNAMBIG_NTS, start=1)}
-# NUM_NT_BINS is used in counting the number of distinct nucleotides (1, 2, 3, or 4) at positions in
-# internally ungapped alignments: there is one bin (value 0) for end gaps in the alignment.
-NUM_NT_BINS = len(UNAMBIG_NTS) + 1
 
 AMINO_ACIDS = constants.amino_acids
 ANTICODON_AA_DICT = constants.anticodon_to_AA
@@ -466,15 +466,194 @@ def get_extra_fiveprime_info(seqs_U):
     uniq_with_xtra_5prime_count = 0
     read_with_xtra_5prime_count = 0
     # Find the number of reads containing each unique 5' extension.
-    long_5prime_extension_dict = {}
+    long_5prime_extension_dict = defaultdict(int)
     for seq_U in seqs_U:
         if seq_U.xtra_5prime_length:
             uniq_with_xtra_5prime_count += 1
             read_with_xtra_5prime_count += seq_U.read_count
             if seq_U.xtra_5prime_length >= MIN_LENGTH_LONG_5PRIME_EXTENSION:
-                long_5prime_extension_dict[seq_U.string[: seq_U.xtra_5prime_length]] = seq_U.read_count
+                long_5prime_extension_dict[seq_U.string[: seq_U.xtra_5prime_length]] += seq_U.read_count
 
     return uniq_with_xtra_5prime_count, read_with_xtra_5prime_count, long_5prime_extension_dict
+
+
+def get_trimmed_indel_sequence_placement(length_T, start_Ti_in_Ni, stop_Ti_in_Ni, length_3prime_cut, positions_Ni_in_M):
+    """Find where M counts the reads of a T that is in one of its Ni.
+
+    A start and stop are not enough if there is an indel in T or if nts were cut from the 3' end of
+    T to fit M. A CIGAR string then shows which nt of T is at each position of M.
+
+    Parameters
+    ==========
+    length_T : int
+        Length of T.
+
+    start_Ti_in_Ni, stop_Ti_in_Ni : int, int
+        Location in Ni of the Ti made from T.
+
+    length_3prime_cut : int
+        Number of nts at the 3' end of T that are not in Ti.
+
+    positions_Ni_in_M : numpy.ndarray
+        Position in M of each nt of Ni, with -1 for an inserted nt.
+
+    Returns
+    =======
+    tuple
+        The start of T in M, the stop, and a CIGAR string of the alignment of T to M. The string has
+        M for aligned nts, I for an insertion, D for a deletion, and S for nts at the ends of T that
+        M does not count. It is None if the start and stop are enough. If no nts of T are aligned to
+        M, None is returned instead of a tuple.
+    """
+    start, stop = start_Ti_in_Ni, stop_Ti_in_Ni
+    # M does not count an insertion that is only partly in Ti.
+    while 0 < start < stop and max(positions_Ni_in_M[start - 1: start + 1]) == -1:
+        start += 1
+    while start < stop < len(positions_Ni_in_M) and max(positions_Ni_in_M[stop - 1: stop + 1]) == -1:
+        stop -= 1
+
+    operations = 'S' * (length_T - length_3prime_cut - (stop_Ti_in_Ni - start))
+    aligned_positions = []
+    for pos_M in positions_Ni_in_M[start: stop].tolist():
+        if pos_M == -1:
+            operations += 'I'
+            continue
+        if aligned_positions:
+            operations += 'D' * (pos_M - aligned_positions[-1] - 1)
+        operations += 'M'
+        aligned_positions.append(pos_M)
+    operations += 'S' * (stop_Ti_in_Ni - stop + length_3prime_cut)
+
+    if not aligned_positions:
+        return None
+    if re.fullmatch('S*M+', operations):
+        cigar = None
+    else:
+        cigar = ''.join([f'{len(list(group))}{operation}' for operation, group in groupby(operations)])
+    return aligned_positions[0], aligned_positions[-1] + 1, cigar
+
+
+def get_aligned_positions(length, start, insert_starts, insert_lengths, del_starts, del_lengths):
+    """Find the position in M of each nt of a seq that is aligned to M with indels.
+
+    Parameters
+    ==========
+    length : int
+        Length of the seq.
+
+    start : int
+        Position in M of the first nt of the seq, which is negative if the seq starts before M.
+
+    insert_starts, insert_lengths : tuple, tuple
+        Position in the seq of the first nt of each insertion, and the length of the insertion.
+
+    del_starts, del_lengths : tuple, tuple
+        Position in the seq of the nt before each deletion, and the length of the deletion.
+
+    Returns
+    =======
+    numpy.ndarray
+        Inserted nts and nts before M have negative numbers.
+    """
+    positions = np.arange(start, start + length)
+    for insert_start, insert_length in zip(insert_starts, insert_lengths):
+        positions[insert_start: ] -= insert_length
+    for del_start, del_length in zip(del_starts, del_lengths):
+        positions[del_start + 1: ] += del_length
+    for insert_start, insert_length in zip(insert_starts, insert_lengths):
+        positions[insert_start: insert_start + insert_length] = -1
+    return positions
+
+
+def get_indel_config(positions):
+    """Find the indels in a seq from the position in M of each nt, the reverse of
+    `get_aligned_positions`.
+
+    This is needed for N that are aligned to M by way of another M, as their indels come from two
+    alignments.
+
+    Parameters
+    ==========
+    positions : numpy.ndarray
+        Position in M of each nt of the seq. Inserted nts and nts before M have negative numbers.
+
+    Returns
+    =======
+    tuple
+        The first three items are tuples of the starts of insertions in the seq, their starts in M,
+        and their lengths. The other three are the same for deletions. An insertion starts in M at
+        the nt before it, and a deletion starts in the seq at the nt before it.
+    """
+    indices = np.flatnonzero(positions >= 0)
+    insert_lengths = np.diff(indices) - 1
+    del_lengths = np.diff(positions[indices]) - 1
+    indices_before_insertions = indices[: -1][insert_lengths > 0]
+    indices_before_deletions = indices[: -1][del_lengths > 0]
+    indel_config = (indices_before_insertions + 1,
+                    positions[indices_before_insertions],
+                    insert_lengths[insert_lengths > 0],
+                    indices_before_deletions,
+                    positions[indices_before_deletions] + 1,
+                    del_lengths[del_lengths > 0])
+    return tuple(tuple(values.tolist()) for values in indel_config)
+
+
+def choose_alignment(string, string_M, *alignments):
+    """Choose the alignment of a seq to M with the fewest differences.
+
+    Differences are mismatches, inserted and deleted nts, and 5' nts that are cut although M has nts
+    there. Nts inserted next to a deletion are aligned to the deleted positions, so an indel is only
+    left if the insertion and deletion differ in length.
+
+    An alignment without indels is also considered, unless it starts before M. It ends at the same
+    position in M as the last of the given alignments, and the same 5' nts are cut. In a tie, it is
+    preferred, since substitutions are more common than indels, and then the alignment that is given
+    first.
+
+    Parameters
+    ==========
+    string : str
+        The seq.
+
+    string_M : str
+        The representative seq of M.
+
+    alignments : numpy.ndarray
+        Position in M of each nt of the seq in each alignment, as found by `get_aligned_positions`.
+        The positions can continue beyond the 3' end of the seq.
+
+    Returns
+    =======
+    numpy.ndarray
+        The chosen alignment.
+    """
+    for positions in alignments:
+        # Nts beyond the 3' end of M will be cut, so there are no indels in them.
+        last_index = np.flatnonzero((positions >= 0) & (positions < len(string_M)))[-1]
+        positions[last_index: ] = positions[last_index] + np.arange(len(positions) - last_index)
+        # Nts inserted next to a deletion take the deleted positions.
+        for index in range(1, last_index):
+            next_position = positions[index - 1] + 1
+            if positions[index] < 0 < next_position and next_position not in positions:
+                positions[index] = next_position
+
+    positions = alignments[-1]
+    first_index = np.argmax(positions >= 0)
+    positions_without_indels = np.arange(len(positions)) + positions[-1] + 1 - len(positions)
+    if positions_without_indels[first_index] >= 0:
+        positions_without_indels[: first_index] = -1
+        alignments = (positions_without_indels, ) + alignments
+
+    def get_diff_count(positions):
+        positions = positions[: len(string)]
+        indices = np.flatnonzero((positions >= 0) & (positions < len(string_M)))
+        positions = positions[indices]
+        mismatch_count = sum([string[index] != string_M[position] for index, position in zip(indices, positions)])
+        indel_length = sum(np.diff(indices) - 1) + sum(np.diff(positions) - 1)
+        cut_length = min(indices[0], positions[0])
+        return mismatch_count + indel_length + cut_length
+
+    return min(alignments, key=get_diff_count)
 
 
 class TrimmedFullProfileSequence(TrimmedSequence):
@@ -603,18 +782,21 @@ class TrimmedIndelSequence(TrimmedSequence):
 
     __slots__ = (
         'name',
+        'from_nonspec_T',
         'read_3prime_terminus_count_dict',
         'uniq_with_xtra_5prime_count',
         'read_with_xtra_5prime_count',
         'long_5prime_extension_dict'
     )
 
-    def __init__(self, string, seqs_U):
+    def __init__(self, string, seqs_U, from_nonspec_T=False):
         represent_U = get_representative_unique_sequence(seqs_U)
         super().__init__(string, seqs_U)
         self.name = name = represent_U.name
         for seq_U in seqs_U:
             seq_U.name_T = name
+        # A Ti formed from a T that other N also hold is nonspecific, like the T in those N.
+        self.from_nonspec_T = from_nonspec_T
 
         self.read_3prime_terminus_count_dict = get_read_threeprime_terminus_count_dict(seqs_U)
 
@@ -823,6 +1005,8 @@ class NormalizedFullProfileSequence(NormalizedSequence):
                     nonspec_map_seq_count += 1
                     nonspec_map_read_count += seq_T.read_count
                     nonspec_read_xtra_5prime_count += seq_T.read_with_xtra_5prime_count
+                    for string_5prime_extension, read_count in seq_T.long_5prime_extension_dict.items():
+                        nonspec_long_5prime_extension_dict[string_5prime_extension] += read_count
                 else:
                     for string_3prime_terminus, read_count in seq_T.read_3prime_terminus_count_dict.items():
                         nonspec_read_3prime_terminus_count_dict[string_3prime_terminus] += read_count
@@ -961,13 +1145,13 @@ class NormalizedIndelSequence(NormalizedSequence):
         nonspec_read_3prime_terminus_count_dict = defaultdict(int)
         for seq_Ti, start_Ti_in_Ni in zip(seqs_T, self.starts_T_in_N):
             read_count = seq_Ti.read_count
-            orig_U = dict_Ui[seq_Ti.names_U[0]].orig_U
-            if len(seq_Ti.names_N) == 1:
+            is_mapped = isinstance(dict_Ui[seq_Ti.names_U[0]].orig_U, UniqueMappedSequence)
+            if len(seq_Ti.names_N) == 1 and not seq_Ti.from_nonspec_T:
                 spec_read_count += read_count
                 if seq_Ti.read_with_xtra_5prime_count:
                     spec_read_xtra_5prime_count += seq_Ti.read_with_xtra_5prime_count
-                if isinstance(orig_U, UniqueMappedSequence):
-                    spec_map_read_count += 1
+                if is_mapped:
+                    spec_map_read_count += read_count
                 covs = spec_covs
                 insert_covs = spec_insert_covs
                 del_covs = spec_del_covs
@@ -977,8 +1161,8 @@ class NormalizedIndelSequence(NormalizedSequence):
                 nonspec_read_count += read_count
                 if seq_Ti.read_with_xtra_5prime_count:
                     nonspec_read_xtra_5prime_count += seq_Ti.read_with_xtra_5prime_count
-                if isinstance(orig_U, UniqueMappedSequence):
-                    nonspec_map_read_count += 1
+                if is_mapped:
+                    nonspec_map_read_count += read_count
                 covs = nonspec_covs
                 insert_covs = nonspec_insert_covs
                 del_covs = nonspec_del_covs
@@ -1001,8 +1185,10 @@ class NormalizedIndelSequence(NormalizedSequence):
             for string_5prime, extension_read_count in seq_Ti.long_5prime_extension_dict.items():
                 long_5prime_extension_dict[string_5prime] += extension_read_count
 
-            for string_3prime, terminus_read_count in seq_Ti.read_3prime_terminus_count_dict.items():
-                read_3prime_terminus_count_dict[string_3prime] += terminus_read_count
+            # As in Nf, mapped fragments, which lack the 3' end, add no 3' termini.
+            if not is_mapped:
+                for string_3prime, terminus_read_count in seq_Ti.read_3prime_terminus_count_dict.items():
+                    read_3prime_terminus_count_dict[string_3prime] += terminus_read_count
         self.spec_read_count = spec_read_count
         self.nonspec_read_count = nonspec_read_count
         self.spec_covs = spec_covs
@@ -1027,15 +1213,19 @@ class ModifiedSequence(object):
     """This object represents a tRNA sequence with sites of predicted potential mod-induced subs
     and, optionally, indels.
 
-    The `anvi-trnaseq` workflow aggregates similar Nf. The aggregations are decomposed into clusters
-    of Nf distinguished by potential mod-induced subs (3-4 different nts at ≥1 aligned positions). M
-    is instantiated with the list of Nf, with the first Nf being longest or tied for longest.
-    Corresponding lists of Nf sub positions in M are required. The workflow later finds Ni and adds
-    them to M. Lists of indel positions in M and indel lengths are needed. The `init` method of M is
-    called to calculate coverages and other information from nts, subs, and indels, if present.
+    The `anvi-trnaseq` workflow clusters similar Nf around a seed Nf. The seed and the Nf in its
+    cluster that only differ from it by potential mod-induced subs (3-4 different nts at ≥1 aligned
+    positions) make an M. An Nf can only be in one M. M is instantiated with the list of these Nf,
+    starting with the seed, which is longest or tied for longest, and with the sub positions in M.
+    The workflow later finds Ni and adds them to M. These can include the members of another M that
+    is an indel variant of the same tRNA. Ni add their mismatches to the sub positions, even where
+    there are only 2 different nts. Lists of indel positions in M and indel lengths are needed. The
+    `init` method of M is called to calculate coverages and other information from nts, subs, and
+    indels, if present.
 
     The workflow requires that Ni be assigned to 1 M for simplicity's sake. If the same Ni can arise
-    from indels in multiple M, then Ni is disregarded.
+    from indels in multiple M, then Ni is assigned to the M with the most reads, and to M with a
+    complete feature profile before any without.
 
     M EXAMPLE:
     Consider E. coli tRNA-Ala-GGC-1-1, with detected mods at positions 17 and 46. As seen in the N
@@ -1067,6 +1257,7 @@ class ModifiedSequence(object):
         'sub_positions',
         'name',
         'length',
+        'names_Nq',
         'names_Ni',
         'starts_Ni_in_M',
         'insert_starts',
@@ -1093,7 +1284,8 @@ class ModifiedSequence(object):
         'nonspec_insert_covs',
         'spec_del_covs',
         'nonspec_del_covs',
-        'consensus_string'
+        'consensus_string',
+        'T_placement_dict'
     )
 
     def __init__(self, seqs_Nb, sub_positions):
@@ -1103,6 +1295,8 @@ class ModifiedSequence(object):
         for seq_Nb in seqs_Nb:
             seq_Nb.names_M.append(name)
         self.length = len(seqs_Nb[0].string)
+        # Nq are the N aligned to M with indels, from which Ni are made.
+        self.names_Nq = tuple()
         self.names_Ni = tuple()
         self.starts_Ni_in_M = tuple()
         self.insert_starts = None
@@ -1130,11 +1324,23 @@ class ModifiedSequence(object):
         self.spec_del_covs = None
         self.nonspec_del_covs = None
         self.consensus_string = None
+        self.T_placement_dict = None
 
 
-    def init(self, seqs_Nb, seqs_Ni):
-        """Set attributes for a "finalized" set of input Ns and Ni objects."""
+    def init(self, seqs_Nb, seqs_Ni, dict_T, seqs_Ti_with_Ui_in_Ni):
+        """Set attributes for a "finalized" set of input Nb and Ni objects.
+
+        A T can be in more than one member of M, but its reads are counted once, where the T is first
+        found: in the Nb in the order of M, then in the Ni. The Ui of a Ti can come from more than one
+        T, and those of a T already counted are skipped. Reads are specific to M when every N
+        containing their T is an Nb or Nq of M. Reads are otherwise counted as in the `init` methods
+        of Nf and Ni.
+
+        Nonspecific reads are also counted in other N, and `anvi-merge-trnaseq` can join these with
+        M in a seed. The location in M of each nonspecific T is recorded so that the merge can find
+        and remove the extra counts of its reads."""
         self.names_Nb = tuple(self.names_Nb)
+        names_N_in_M = set(self.names_Nb + self.names_Nq)
 
         spec_read_count = 0
         nonspec_read_count = 0
@@ -1149,42 +1355,64 @@ class ModifiedSequence(object):
         length_M = self.length
         spec_covs_M = np.zeros(length_M, dtype=int)
         nonspec_covs_M = np.zeros(length_M, dtype=int)
+        names_counted_T = set()
+        T_placement_dict = {}
 
 
-        # Find the read counts of different types of seqs composing M.
-        for seq_N in seqs_Nb + seqs_Ni:
-            spec_read_count += seq_N.spec_read_count
-            nonspec_read_count += seq_N.nonspec_read_count
-            spec_map_read_count += seq_N.spec_map_read_count
-            nonspec_map_read_count += seq_N.nonspec_map_read_count
-            spec_read_xtra_5prime_count += seq_N.spec_read_xtra_5prime_count
-            nonspec_read_xtra_5prime_count += seq_N.nonspec_read_xtra_5prime_count
-            for string_5prime, read_count in seq_N.spec_long_5prime_extension_dict.items():
-                spec_long_5prime_extension_dict[string_5prime] += read_count
-            for string_5prime, read_count in seq_N.nonspec_long_5prime_extension_dict.items():
-                nonspec_long_5prime_extension_dict[string_5prime] += read_count
-            for string_3prime, read_count in seq_N.spec_read_3prime_terminus_count_dict.items():
-                spec_read_3prime_terminus_count_dict[string_3prime] += read_count
-            for string_3prime, read_count in seq_N.nonspec_read_3prime_terminus_count_dict.items():
-                nonspec_read_3prime_terminus_count_dict[string_3prime] += read_count
-
-
-        # Find the covs of subs in Nb.
+        # Find the covs of nts and subs in Nb.
         sub_positions = self.sub_positions
         spec_sub_covs = np.zeros((len(sub_positions), len(UNAMBIG_NTS)), dtype=int)
         nonspec_sub_covs = np.zeros((len(sub_positions), len(UNAMBIG_NTS)), dtype=int)
 
         reverse_sub_positions = sub_positions[::-1]
         for seq_Nb in seqs_Nb:
+            string_Nb = seq_Nb.string
             # N are aligned with the 3' end of M.
-            start_Nb_in_M = length_M - len(seq_Nb.string)
-            spec_covs_M[start_Nb_in_M: ] += seq_Nb.spec_covs
-            nonspec_covs_M[start_Nb_in_M: ] += seq_Nb.nonspec_covs
+            start_Nb_in_M = length_M - len(string_Nb)
+            spec_covs_Nb = np.zeros(len(string_Nb), dtype=int)
+            nonspec_covs_Nb = np.zeros(len(string_Nb), dtype=int)
+            for name_T, start_T_in_Nb, stop_T_in_Nb in zip(seq_Nb.names_T, seq_Nb.starts_T_in_N, seq_Nb.stops_T_in_N):
+                if name_T in names_counted_T:
+                    continue
+                names_counted_T.add(name_T)
+                seq_T = dict_T[name_T]
+                read_count = seq_T.read_count
+                if names_N_in_M.issuperset(seq_T.names_N):
+                    spec_read_count += read_count
+                    spec_covs_Nb[start_T_in_Nb: stop_T_in_Nb] += read_count
+                    if isinstance(seq_T, TrimmedMappedSequence):
+                        spec_map_read_count += read_count
+                        spec_read_xtra_5prime_count += seq_T.read_with_xtra_5prime_count
+                        for string_5prime, extension_read_count in seq_T.long_5prime_extension_dict.items():
+                            spec_long_5prime_extension_dict[string_5prime] += extension_read_count
+                    else:
+                        for string_3prime, terminus_read_count in seq_T.read_3prime_terminus_count_dict.items():
+                            spec_read_3prime_terminus_count_dict[string_3prime] += terminus_read_count
+                        if not isinstance(seq_T, TrimmedTruncatedProfileSequence):
+                            spec_read_xtra_5prime_count += seq_T.read_with_xtra_5prime_count
+                            for string_5prime, extension_read_count in seq_T.long_5prime_extension_dict.items():
+                                spec_long_5prime_extension_dict[string_5prime] += extension_read_count
+                else:
+                    T_placement_dict[name_T] = (start_Nb_in_M + start_T_in_Nb, start_Nb_in_M + stop_T_in_Nb, None)
+                    nonspec_read_count += read_count
+                    nonspec_covs_Nb[start_T_in_Nb: stop_T_in_Nb] += read_count
+                    if isinstance(seq_T, TrimmedMappedSequence):
+                        nonspec_map_read_count += read_count
+                        nonspec_read_xtra_5prime_count += seq_T.read_with_xtra_5prime_count
+                        for string_5prime, extension_read_count in seq_T.long_5prime_extension_dict.items():
+                            nonspec_long_5prime_extension_dict[string_5prime] += extension_read_count
+                    else:
+                        for string_3prime, terminus_read_count in seq_T.read_3prime_terminus_count_dict.items():
+                            nonspec_read_3prime_terminus_count_dict[string_3prime] += terminus_read_count
+                        if not isinstance(seq_T, TrimmedTruncatedProfileSequence):
+                            nonspec_read_xtra_5prime_count += seq_T.read_with_xtra_5prime_count
+                            for string_5prime, extension_read_count in seq_T.long_5prime_extension_dict.items():
+                                nonspec_long_5prime_extension_dict[string_5prime] += extension_read_count
+
+            spec_covs_M[start_Nb_in_M: ] += spec_covs_Nb
+            nonspec_covs_M[start_Nb_in_M: ] += nonspec_covs_Nb
 
             # Find the covs of subs in Nb. Loop through subs from the 3' end of Nb and M.
-            string_Nb = seq_Nb.string
-            spec_covs_Nb = seq_Nb.spec_covs
-            nonspec_covs_Nb = seq_Nb.nonspec_covs
             for sub_index, sub_pos_M in enumerate(reverse_sub_positions, 1):
                 if sub_pos_M < start_Nb_in_M:
                     # Remaining subs are 5' of Nb.
@@ -1198,13 +1426,85 @@ class ModifiedSequence(object):
         # Find the covs of M positions, subs, and indels.
         insert_covs_dict = {}
         del_covs_dict = {}
-        for seq_Ni, start_Ni_in_M in zip(seqs_Ni, self.starts_Ni_in_M):
+        for seq_Ni, start_Ni_in_M, seqs_Ti_with_Ui in zip(seqs_Ni, self.starts_Ni_in_M, seqs_Ti_with_Ui_in_Ni):
+            string_Ni = seq_Ni.string
+            insert_starts_Ni = seq_Ni.insert_starts_Ni
+            insert_stops_Ni = [insert_start + insert_length for insert_start, insert_length in zip(insert_starts_Ni, seq_Ni.insert_lengths)]
+            del_starts_Ni = seq_Ni.del_starts_Ni
+            spec_covs_Ni = np.zeros(len(string_Ni), dtype=int)
+            nonspec_covs_Ni = np.zeros(len(string_Ni), dtype=int)
+            spec_insert_covs_Ni = np.zeros(len(insert_starts_Ni), dtype=int)
+            nonspec_insert_covs_Ni = np.zeros(len(insert_starts_Ni), dtype=int)
+            spec_del_covs_Ni = np.zeros(len(del_starts_Ni), dtype=int)
+            nonspec_del_covs_Ni = np.zeros(len(del_starts_Ni), dtype=int)
+            nonspec_T_in_Ni_dict = {}
+            for (seq_Ti, seqs_Ui), start_Ti_in_Ni in zip(seqs_Ti_with_Ui, seq_Ni.starts_T_in_N):
+                names_uncounted_T = set([seq_Ui.orig_U.name_T for seq_Ui in seqs_Ui]).difference(names_counted_T)
+                if not names_uncounted_T:
+                    continue
+                names_counted_T.update(names_uncounted_T)
+                stop_Ti_in_Ni = start_Ti_in_Ni + len(seq_Ti.string)
+                is_mapped = isinstance(seqs_Ui[0].orig_U, UniqueMappedSequence)
+                spec_seqs_Ui = []
+                nonspec_seqs_Ui = []
+                for seq_Ui in seqs_Ui:
+                    name_T = seq_Ui.orig_U.name_T
+                    if name_T not in names_uncounted_T:
+                        continue
+                    if names_N_in_M.issuperset(dict_T[name_T].names_N):
+                        spec_seqs_Ui.append(seq_Ui)
+                    else:
+                        nonspec_seqs_Ui.append(seq_Ui)
+                        # The 3' terminus of Ui includes the nts cut from the 3' end of T.
+                        length_3prime_cut = seq_Ui.length_3prime_terminus
+                        if not is_mapped:
+                            length_3prime_cut -= seq_Ui.orig_U.length_3prime_terminus
+                        nonspec_T_in_Ni_dict[name_T] = (start_Ti_in_Ni, stop_Ti_in_Ni, length_3prime_cut)
+                for is_spec, seqs_Ui_to_count in ((True, spec_seqs_Ui), (False, nonspec_seqs_Ui)):
+                    if not seqs_Ui_to_count:
+                        continue
+                    read_count = sum([seq_Ui.read_count for seq_Ui in seqs_Ui_to_count])
+                    _, read_xtra_5prime_count, long_5prime_extension_dict_Ui = get_extra_fiveprime_info(seqs_Ui_to_count)
+                    if is_spec:
+                        spec_read_count += read_count
+                        spec_read_xtra_5prime_count += read_xtra_5prime_count
+                        if is_mapped:
+                            spec_map_read_count += read_count
+                        covs_Ni = spec_covs_Ni
+                        insert_covs_Ni = spec_insert_covs_Ni
+                        del_covs_Ni = spec_del_covs_Ni
+                        long_5prime_extension_dict = spec_long_5prime_extension_dict
+                        read_3prime_terminus_count_dict = spec_read_3prime_terminus_count_dict
+                    else:
+                        nonspec_read_count += read_count
+                        nonspec_read_xtra_5prime_count += read_xtra_5prime_count
+                        if is_mapped:
+                            nonspec_map_read_count += read_count
+                        covs_Ni = nonspec_covs_Ni
+                        insert_covs_Ni = nonspec_insert_covs_Ni
+                        del_covs_Ni = nonspec_del_covs_Ni
+                        long_5prime_extension_dict = nonspec_long_5prime_extension_dict
+                        read_3prime_terminus_count_dict = nonspec_read_3prime_terminus_count_dict
+
+                    covs_Ni[start_Ti_in_Ni: stop_Ti_in_Ni] += read_count
+                    for insert_index, (insert_start, insert_stop) in enumerate(zip(insert_starts_Ni, insert_stops_Ni)):
+                        if start_Ti_in_Ni <= insert_start and stop_Ti_in_Ni >= insert_stop:
+                            insert_covs_Ni[insert_index] += read_count
+                    for del_index, del_start in enumerate(del_starts_Ni):
+                        if start_Ti_in_Ni <= del_start and stop_Ti_in_Ni > del_start + 1:
+                            del_covs_Ni[del_index] += read_count
+                    for string_5prime, extension_read_count in long_5prime_extension_dict_Ui.items():
+                        long_5prime_extension_dict[string_5prime] += extension_read_count
+                    if not is_mapped:
+                        for string_3prime, terminus_read_count in get_read_threeprime_terminus_count_dict(seqs_Ui_to_count).items():
+                            read_3prime_terminus_count_dict[string_3prime] += terminus_read_count
+
             # Find insertion covs in Ni.
-            for insert_Ni_start, insert_M_start, insert_length, spec_insert_cov, nonspec_insert_cov in zip(seq_Ni.insert_starts_Ni,
+            for insert_Ni_start, insert_M_start, insert_length, spec_insert_cov, nonspec_insert_cov in zip(insert_starts_Ni,
                                                                                                            seq_Ni.insert_starts_M,
                                                                                                            seq_Ni.insert_lengths,
-                                                                                                           seq_Ni.spec_insert_covs,
-                                                                                                           seq_Ni.nonspec_insert_covs):
+                                                                                                           spec_insert_covs_Ni,
+                                                                                                           nonspec_insert_covs_Ni):
                 try:
                     insert_covs = insert_covs_dict[(insert_M_start, seq_Ni.string[insert_Ni_start: insert_Ni_start + insert_length])]
                     insert_covs[0] += spec_insert_cov
@@ -1215,8 +1515,8 @@ class ModifiedSequence(object):
             # Find deletion covs in Ni.
             for del_M_start, del_length, spec_del_cov, nonspec_del_cov in zip(seq_Ni.del_starts_M,
                                                                               seq_Ni.del_lengths,
-                                                                              seq_Ni.spec_del_covs,
-                                                                              seq_Ni.nonspec_del_covs):
+                                                                              spec_del_covs_Ni,
+                                                                              nonspec_del_covs_Ni):
                 try:
                     del_covs = del_covs_dict[(del_M_start, del_length)]
                     del_covs[0] += spec_del_cov
@@ -1226,9 +1526,6 @@ class ModifiedSequence(object):
 
             # Find nt and sub covs in Ni. Loop through each nt of Ni to account for the positions of
             # indels, a more complex process than that used for Nb.
-            string_Ni = seq_Ni.string
-            spec_covs_Ni = seq_Ni.spec_covs
-            nonspec_covs_Ni = seq_Ni.nonspec_covs
 
             # Make an iterator of the positions of inserted nts in Ni.
             iter_Ni_insert_positions = iter(chain.from_iterable(
@@ -1250,6 +1547,7 @@ class ModifiedSequence(object):
                 next_Ni_del_length = -1
 
             nt_pos_M = start_Ni_in_M
+            positions_Ni_in_M = np.full(len(string_Ni), -1, dtype=int)
             sub_index = bisect_left(sub_positions, start_Ni_in_M)
             iter_M_sub_positions = iter(sub_positions[sub_index: ])
             try:
@@ -1281,10 +1579,9 @@ class ModifiedSequence(object):
                             sub_index += 1
                         except StopIteration:
                             break
-                    nt_pos_M += 1
-                    continue
 
-                # To make it to this point, the position is not an indel.
+                # To make it to this point, the position is not an insertion.
+                positions_Ni_in_M[nt_pos_Ni] = nt_pos_M
                 if nt_pos_M == next_M_sub_pos:
                     spec_cov_Ni = spec_covs_Ni[nt_pos_Ni]
                     nonspec_cov_Ni = nonspec_covs_Ni[nt_pos_Ni]
@@ -1299,10 +1596,14 @@ class ModifiedSequence(object):
                     except StopIteration:
                         next_M_sub_pos = -1
                 else:
-                    spec_covs_M[nt_pos_M] += seq_Ni.spec_covs[nt_pos_Ni]
-                    nonspec_covs_M[nt_pos_M] += seq_Ni.nonspec_covs[nt_pos_Ni]
+                    spec_covs_M[nt_pos_M] += spec_covs_Ni[nt_pos_Ni]
+                    nonspec_covs_M[nt_pos_M] += nonspec_covs_Ni[nt_pos_Ni]
 
                 nt_pos_M += 1
+
+            for name_T, (start_Ti_in_Ni, stop_Ti_in_Ni, length_3prime_cut) in nonspec_T_in_Ni_dict.items():
+                T_placement_dict[name_T] = get_trimmed_indel_sequence_placement(
+                    len(dict_T[name_T].string), start_Ti_in_Ni, stop_Ti_in_Ni, length_3prime_cut, positions_Ni_in_M)
 
         # Record the positions, lengths, and coverages of insertions in M.
         insert_starts = []
@@ -1357,6 +1658,7 @@ class ModifiedSequence(object):
         self.spec_del_covs = tuple(spec_del_covs)
         self.nonspec_del_covs = tuple(nonspec_del_covs)
         self.consensus_string = consensus_string
+        self.T_placement_dict = T_placement_dict
 
 
 class TRNASeqDataset(object):
@@ -1417,7 +1719,6 @@ class TRNASeqDataset(object):
         self.num_threads = A('num_threads')
         self.skip_fasta_check = A('skip_fasta_check')
         self.profiling_chunk_size = A('profiling_chunk_size')
-        self.alignment_target_chunk_size = A('alignment_target_chunk_size')
 
         if not self.input_fasta_path:
             raise ConfigError("Please specify the path to a FASTA file of tRNA-seq reads using `--fasta-file` or `-f`.")
@@ -1543,6 +1844,9 @@ class TRNASeqDataset(object):
         self.dict_Nc = {}
         self.dict_Ni = {}
         self.dict_M = {}
+        # Ti and Ui made from a T in different M share names, and `dict_Ti` and `dict_Ui` keep only
+        # the last, so the Ti of each Ni and their Ui are kept here for `ModifiedSequence.init`.
+        self.dict_Ti_with_Ui_in_Ni = {}
 
 
     def process(self):
@@ -1587,6 +1891,13 @@ class TRNASeqDataset(object):
         if (load_checkpoint == 'profile'
             or not load_checkpoint):
             # Do the steps between the "profile" and "normalize" checkpoints.
+
+            if not self.dict_Uf:
+                raise ConfigError(f"None of the reads in '{self.input_fasta_path}' was recognized "
+                                  "as tRNA. Recognition starts from the 3' end of a read, so "
+                                  "please make sure that the reads are not reverse complements, "
+                                  "that they do not end in adapters, and that "
+                                  "`--threeprime-termini` contains the 3' ends that you expect.")
 
             # Trim 5' and 3' ends of Uf, forming Tf.
             self.trim_trna_ends()
@@ -1665,7 +1976,8 @@ class TRNASeqDataset(object):
             or not load_checkpoint):
             # Do the steps between the "substitutions" and "indels" checkpoint.
 
-            if self.skip_indel_profiling:
+            if self.skip_indel_profiling or not self.dict_M:
+                # Indels are found by comparison to modified sequences.
                 trnaseq_db = dbops.TRNASeqDatabase(self.trnaseq_db_path, quiet=True)
                 set_meta_value = trnaseq_db.db.set_meta_value
                 set_meta_value('count_Nqf_with_indels', 0)
@@ -1679,9 +1991,13 @@ class TRNASeqDataset(object):
             self.progress.update("...")
             dict_Nf = self.dict_Nf
             dict_Ni = self.dict_Ni
+            dict_T = ChainMap(self.dict_Tf, self.dict_Tc_trna, self.dict_Tc_nontrna, self.dict_Tm)
+            dict_Ti_with_Ui_in_Ni = self.dict_Ti_with_Ui_in_Ni
             for seq_M in self.dict_M.values():
-                seq_M.init([dict_Nf[name_Nb] for name_Nb in seq_M.names_Nb],
-                           [dict_Ni[name_Ni] for name_Ni in seq_M.names_Ni])
+                seqs_Nb = [dict_Nf[name_Nb] for name_Nb in seq_M.names_Nb]
+                seqs_Ni = [dict_Ni[name_Ni] for name_Ni in seq_M.names_Ni]
+                seqs_Ti_with_Ui_in_Ni = [dict_Ti_with_Ui_in_Ni[name_Ni] for name_Ni in seq_M.names_Ni]
+                seq_M.init(seqs_Nb, seqs_Ni, dict_T, seqs_Ti_with_Ui_in_Ni)
             self.progress.end()
 
             self.report_M_stats()
@@ -1701,6 +2017,7 @@ class TRNASeqDataset(object):
         self.write_trimmed_table()
         self.write_normalized_table()
         self.write_modified_table()
+        self.write_trimmed_placements_table()
 
         # Write supplementary text files.
         self.write_nontrna_supplement()
@@ -1736,10 +2053,20 @@ class TRNASeqDataset(object):
                               "`--num-threads` wants a value greater than 0. "
                               f"Last we checked, {self.num_threads} is not greater than 0.")
 
+        if not 0 < self.agglom_max_mismatch_freq < 1:
+            raise ConfigError(f"The value of `--agglomeration-max-mismatch-freq` should be at "
+                              f"least 0.01 and less than 1. It is rounded to the nearest "
+                              f"hundredth, and yours is {self.agglom_max_mismatch_freq}.")
+
         self.parsed_3prime_termini = self.threeprime_termini_sanity_check()
         trnaidentifier.TRNAFeatureParameterizer.set_threeprime_termini(self.parsed_3prime_termini)
         # The following variable is only used as part of a heuristic in `find_indels`.
         self.max_length_3prime_terminus = max([len(t) for t in self.parsed_3prime_termini])
+
+        if not self.skip_indel_profiling and not 0 < self.max_indel_freq <= 0.5:
+            raise ConfigError(f"The value of `--max-indel-freq` should be at least 0.01 and at "
+                              f"most 0.5. It is rounded to the nearest hundredth, and yours is "
+                              f"{self.max_indel_freq}.")
 
         self.run.info("Input FASTA file", self.input_fasta_path, nl_after=1)
 
@@ -1950,7 +2277,12 @@ class TRNASeqDataset(object):
                     input_count += 1
 
             while fetched_profile_count < interval_stop:
-                profile, read_count = output_queue.get()
+                raise_if_process_failed(processes, "finding tRNA features in reads", self.progress)
+                try:
+                    # Check the processes again after 1 s without a result.
+                    profile, read_count = output_queue.get(timeout=1)
+                except queue.Empty:
+                    continue
                 fetched_profile_count += 1
 
                 name = profile.name
@@ -1977,11 +2309,13 @@ class TRNASeqDataset(object):
         get_summary_line = self.get_summary_line
         with open(self.analysis_summary_path, 'a') as f:
             f.write(get_summary_line("Time elapsed profiling tRNA (min)", time.time() - start_time, is_time_value=True))
+            f.write(get_summary_line("Reads left out due to ambiguous nts", self.ambig_read_count))
             f.write(get_summary_line("Reads processed", total_read_count))
             f.write(get_summary_line("Unique seqs processed", total_uniq_count))
 
         self.progress.end()
 
+        self.run.info("Reads left out due to ambiguous nts", self.ambig_read_count, mc='green')
         self.run.info("Reads processed", total_read_count, mc='green')
         self.run.info("Unique seqs processed", total_uniq_count, mc='green')
 
@@ -1993,7 +2327,10 @@ class TRNASeqDataset(object):
 
 
     def unique_reads(self):
-        """Dereplicate input reads."""
+        """Dereplicate input reads.
+
+        Reads with letters other than A, C, G, and T, such as N, are left out, as neither base pairs
+        nor substitutions are defined for them."""
         self.progress.new("Loading reads")
         self.progress.update("...")
 
@@ -2001,15 +2338,25 @@ class TRNASeqDataset(object):
         names = []
         seqs = []
         read_count = 0
+        ambig_read_count = 0
+        unambig_nts = set(UNAMBIG_NTS)
         while next(fasta):
+            if not unambig_nts.issuperset(fasta.seq):
+                ambig_read_count += 1
+                continue
             names.append(fasta.id)
             seqs.append(fasta.seq)
             read_count += 1
         fasta.close()
         self.read_count = read_count
+        self.ambig_read_count = ambig_read_count
 
         self.progress.end()
 
+        if not seqs:
+            raise ConfigError(f"All of the reads in '{self.input_fasta_path}' have letters other "
+                              "than A, C, G, and T, such as N. `anvi-trnaseq` leaves out these "
+                              "reads, so there is nothing to analyze.")
 
         self.progress.new("Dereplicating reads")
         self.progress.update("...")
@@ -2417,16 +2764,18 @@ class TRNASeqDataset(object):
             # Reaching this point means that there are multiple Tf with "complete profiles" in the
             # cluster.
 
-            # If the two shortest Tf with complete feature profiles differ by the
-            # post-transcriptionally added 5'-G of tRNA-His, then they should both be maintained as
-            # separate Tf.
+            # If the two shortest Tf with complete feature profiles differ by the 5'-G of tRNA-His
+            # (G-1), the Tf with G-1 represents an Nf that also holds the Tf lacking it only when it
+            # has more reads. Otherwise, it is consolidated into the Tf lacking G-1, like other
+            # longer Tf with complete profiles.
             if seqs_Tf[complete_profile_indices[-2]].has_His_G:
                 if seqs_Tf[complete_profile_indices[-1]].string == seqs_Tf[complete_profile_indices[-2]].string[1: ]:
 
                     if len(complete_profile_indices) == 2:
                         assert complete_profile_indices[-2] == 0
-                        dict_Tf_His[seqs_Tf[1].name] = seqs_Tf
-                        continue
+                        if seqs_Tf[0].read_count > seqs_Tf[1].read_count:
+                            dict_Tf_His[seqs_Tf[1].name] = seqs_Tf
+                            continue
 
                     # Perhaps more than two Tf in the cluster have "complete" profiles, though this
                     # has not been checked. In this case, consolidate the Tf, retaining the profile
@@ -2695,7 +3044,9 @@ class TRNASeqDataset(object):
                 dict_Uc_trna[name_Uc] = seq_Uc
                 seqs_Uc.append(seq_Uc)
 
-            for seq_Nf in seqs_Nf:
+            # The same Nf can be in the clusters of multiple longer Tc, so it can be represented
+            # multiple times in `seqs_Nf`.
+            for seq_Nf in dict.fromkeys(seqs_Nf):
                 seq_Nf.names_T.append(seq_Tc.name)
                 seq_Nf.categories_T.append('Tc_trna')
                 length_Nf = len(seq_Nf.string)
@@ -2921,6 +3272,11 @@ class TRNASeqDataset(object):
             with open(intermed_file_path, 'rb') as f:
                 setattr(self, intermed_file_key, pkl.load(f))
 
+        # The database is incomplete until this run has replaced the tables of the previous one.
+        trnaseq_db = dbops.TRNASeqDatabase(self.trnaseq_db_path, quiet=True)
+        trnaseq_db.db.remove_meta_key_value_pair('trimmed_placements_recorded')
+        trnaseq_db.disconnect()
+
         with open(self.analysis_summary_path, 'a') as f:
             f.write(f"\nAnalysis restarted from the \"{checkpoint_name}\" checkpoint\n")
 
@@ -3048,191 +3404,104 @@ class TRNASeqDataset(object):
         """
         start_time = time.time()
 
-        pid = "Set up search of unprofiled reads to profiled tRNA"
-        self.progress.new(pid)
+        self.progress.new("Mapping unprofiled reads to profiled tRNA")
+        self.progress.update("...")
 
-        self.progress.update("Getting queries from unprofiled reads")
-        temp_dir_path = filesnpaths.get_temp_directory_path()
-        query_fasta_path = os.path.join(temp_dir_path, 'query.fa')
-
-        dict_Un = self.dict_Un
-        min_trna_frag_size = self.min_trna_frag_size
-        query_count = 0
-        with open(query_fasta_path, 'w') as query_fasta:
-            for seq_Un in [seq_Un for seq_Un in dict_Un.values() if len(seq_Un.string) >= min_trna_frag_size]:
-                # Include Un length in the defline for the purposes of parsing vmatch output.
-                query_fasta.write(f">{seq_Un.name}-{len(seq_Un.string)}\n{seq_Un.string}\n")
-                query_count += 1
-
-
-        self.progress.update_pid(pid)
-        self.progress.update("Getting targets from profiled tRNAs")
-        # Un are mapped to Nf with extra 5' bases added when present in underlying U. Multiple
-        # targets for each Nf are therefore produced for different 5' extensions.
-        target_fasta_path = os.path.join(temp_dir_path, 'target.fa')
+        # Un are mapped to Nf with extra 5' bases added when present in underlying U. Nf is searched
+        # alone and with each of its different 5' extensions.
+        targets = []
         dict_Tf = self.dict_Tf
         dict_Uf = self.dict_Uf
         dict_Us = self.dict_Us
-        with open(target_fasta_path, 'w') as target_fasta:
-            for seq_Nf in self.dict_Nf.values():
-                string_Nf = seq_Nf.string
-                # The longest Tf (the first in the list) is by design the only one of the Tf forming
-                # Nf that may have extra 5' bases.
-                longest_Tf = dict_Tf[seq_Nf.names_T[0]]
-                if longest_Tf.uniq_with_xtra_5prime_count > 0:
-                    set_5prime_string = set()
-                    for name_U in longest_Tf.names_U:
-                        try:
-                            seq_U = dict_Uf[name_U]
-                        except KeyError:
-                            seq_U = dict_Us[name_U]
-                        if seq_U.xtra_5prime_length > 0:
-                            set_5prime_string.add(seq_U.string[: seq_U.xtra_5prime_length])
+        dict_Nf = self.dict_Nf
+        for name_Nf, seq_Nf in dict_Nf.items():
+            strings_5prime = {''}
+            # The longest Tf (the first in the list) is by design the only one of the Tf forming Nf
+            # that may have extra 5' bases.
+            longest_Tf = dict_Tf[seq_Nf.names_T[0]]
+            if longest_Tf.uniq_with_xtra_5prime_count > 0:
+                for name_U in longest_Tf.names_U:
+                    try:
+                        seq_U = dict_Uf[name_U]
+                    except KeyError:
+                        seq_U = dict_Us[name_U]
+                    if seq_U.xtra_5prime_length > 0:
+                        strings_5prime.add(seq_U.string[: seq_U.xtra_5prime_length])
+            for string_5prime in sorted(strings_5prime):
+                targets.append((name_Nf, len(string_5prime), string_5prime + seq_Nf.string))
 
-                    # Avoid creating superfluous target seqs that are subseqs of other target seqs
-                    # due to a 5' extension of an Nf being a subseq of a longer 5' extension of the
-                    # same Nf.
-                    strings_5prime = sorted(set_5prime_string, key=lambda string_5prime: -len(string_5prime))
-                    string_5prime_additions = [strings_5prime[0]]
-                    for string_5prime in strings_5prime[1: ]:
-                        length_5prime = len(string_5prime)
-                        for string_5prime_addition in string_5prime_additions:
-                            if string_5prime == string_5prime_addition[-length_5prime: ]:
-                                break
-                        else:
-                            string_5prime_additions.append(string_5prime)
+        # A target can only contain Un that start like one of its stretches of nts with the minimum
+        # length of a fragment. Find these Un, and relate their first nts to their lengths.
+        target_stretches = set()
+        min_trna_frag_size = self.min_trna_frag_size
+        for _, _, string_target in targets:
+            for start in range(len(string_target) - min_trna_frag_size + 1):
+                target_stretches.add(string_target[start: start + min_trna_frag_size])
+        dict_Un = self.dict_Un
+        dict_Un_from_string = {}
+        dict_lengths_from_first_nts = defaultdict(set)
+        for seq_Un in dict_Un.values():
+            string_Un = seq_Un.string
+            first_nts = string_Un[: min_trna_frag_size]
+            if first_nts in target_stretches:
+                dict_Un_from_string[string_Un] = seq_Un
+                dict_lengths_from_first_nts[first_nts].add(len(string_Un))
 
-                    for index_5prime, string_5prime in enumerate(strings_5prime):
-                        # Use an index to distinguish otherwise equivalent targets with different 5'
-                        # extensions of the same length.
-                        target_fasta.write(f">{seq_Nf.name}-{len(string_5prime)}-{index_5prime}\n{string_5prime}{string_Nf}\n")
-                else:
-                    target_fasta.write(f">{seq_Nf.name}-0-0\n{string_Nf}\n") # no extra 5' bases
-        self.progress.end()
+        # Relate Un names to the names of the Nf containing them and their start positions in Nf,
+        # which are negative if Un start in the extra 5' bases of Nf.
+        dict_starts_in_Nf_from_Un_name = defaultdict(dict)
+        for name_Nf, length_5prime, string_target in targets:
+            for start in range(len(string_target) - min_trna_frag_size + 1):
+                first_nts = string_target[start: start + min_trna_frag_size]
+                for length_Un in dict_lengths_from_first_nts.get(first_nts, ()):
+                    seq_Un = dict_Un_from_string.get(string_target[start: start + length_Un])
+                    if seq_Un is None:
+                        continue
 
+                    start_Un_in_Nf = start - length_5prime
+                    if start_Un_in_Nf + len(seq_Un.string) <= 0:
+                        # Ignore Un that align entirely to extra 5' bases. Un mapping exclusively to
+                        # the 5' extension that are long enough to fulfill the minimum length
+                        # requirement may be mapping to an artifactual chimeric sequence.
+                        continue
 
-        # Use a 10x bigger query chunk size than the Vmatch default, as the rather conservative
-        # default is tailored to searches with mismatches/indels. It takes longer to process each
-        # chunk in these searches, and these searches may generate more alignments per chunk.
-        query_chunk_size_default = 10 * Vmatch.QUERY_CHUNK_SIZE_DEFAULT
-        match_df = Vmatch(argparse.Namespace(match_mode='exact_query_substring',
-                                             fasta_db_file=target_fasta_path,
-                                             fasta_query_file=query_fasta_path,
-                                             num_threads=self.num_threads,
-                                             query_chunk_size=query_count // self.num_threads + 1 if query_count < query_chunk_size_default else query_chunk_size_default // self.num_threads,
-                                             temp_dir=temp_dir_path)).search_queries()
+                    # Ensure that Un maps to Nf only once.
+                    dict_starts_in_Nf_from_Un_name[seq_Un.name].setdefault(name_Nf, start_Un_in_Nf)
 
-        pid = "Filtering matches"
-        self.progress.new(pid)
-        self.progress.update("...")
-
-        self.restructure_fragment_match_table(match_df)
-
-        # Process each Un match. Each Un can match more than one Nf.
-        match_gb = match_df.groupby('query_name')
-        del match_df
-        gc.collect()
-
-        fragment_filter_progress_interval = 25000
-        total_matched_queries = len(match_gb)
-        pp_total_matched_queries = pp(total_matched_queries)
-        num_filtered_queries = -1
+        # Each Un with a match yields a Um and Tm. Each Un can match more than one Nf.
         dict_Um = self.dict_Um
         dict_Tm = self.dict_Tm
-        dict_Nf = self.dict_Nf
-        for name_Un, query_match_df in match_gb:
-            num_filtered_queries += 1
-            if num_filtered_queries % fragment_filter_progress_interval == 0:
-                pp_progress_interval_end = pp(total_matched_queries if num_filtered_queries + fragment_filter_progress_interval > total_matched_queries else num_filtered_queries + fragment_filter_progress_interval)
-                self.progress.update_pid(pid)
-                self.progress.update(f"Queries {pp(num_filtered_queries + 1)}-{pp_progress_interval_end}/{pp_total_matched_queries}")
+        for name_Un, dict_starts_in_Nf in sorted(dict_starts_in_Nf_from_Un_name.items()):
+            seq_Un = dict_Un.pop(name_Un)
 
-            # Each Un with a validated match will yield a Um and Tm.
-            seq_Um = None
-            seq_Tm = None
+            # Assume that 5' extensions are the same for Un regardless of Nf, using the most common
+            # one, or the shortest of those that are equally common. This could be false when
+            # 1. tRNA profiling erroneously identified the end of the acceptor stem
+            # or 2. Un mapped to different places at the end of the acceptor stem in different
+            # tRNAs.
+            xtra_5prime_lengths = [max(0, -start_Un_in_Nf)
+                                   for start_Un_in_Nf in dict_starts_in_Nf.values()]
+            xtra_5prime_length = min(multimode(xtra_5prime_lengths))
 
-            for name_Nf, length_target_5prime, query_start, length_Un in zip(query_match_df['target_name'],
-                                                                             query_match_df['length_5prime'],
-                                                                             query_match_df['query_start_in_target'],
-                                                                             query_match_df['query_length']):
-                query_stop = query_start + length_Un
-                stop_Tm_in_Nf = query_stop - length_target_5prime
+            seq_Um = UniqueMappedSequence(seq_Un.string,
+                                          name_Un,
+                                          seq_Un.read_count,
+                                          xtra_5prime_length=xtra_5prime_length)
+            dict_Um[name_Un] = seq_Um
+            seq_Tm = TrimmedMappedSequence(seq_Um)
+            dict_Tm[name_Un] = seq_Tm
 
-                if stop_Tm_in_Nf <= 0:
-                    # Ignore queries that align entirely to extra 5' bases. Un mapping exclusively
-                    # to the 5' extension that are long enough to fulfill the minimum length
-                    # requirement may be mapping to an artifactual chimeric sequence.
-                    continue
-
+            for name_Nf, start_Un_in_Nf in dict_starts_in_Nf.items():
                 seq_Nf = dict_Nf[name_Nf]
-
-                if not seq_Um:
-                    # Enter this block the first time the Un query validly matches an Nf.
-                    seq_Un = dict_Un.pop(name_Un)
-
-                    # Assume that 5' extensions are the same for the query regardless of the reference.
-                    # This could be false when
-                    # 1. tRNA profiling erroneously identified the end of the acceptor stem
-                    # or 2. the query mapped to different places at the end of the acceptor stem in different tRNAs.
-                    if length_target_5prime - query_start > 0:
-                        length_query_5prime = length_target_5prime - query_start
-                        start_Tm_in_Nf = 0
-                    else:
-                        length_query_5prime = 0
-                        start_Tm_in_Nf = query_start - length_target_5prime
-
-                    seq_Um = UniqueMappedSequence(seq_Un.string, name_Un, seq_Un.read_count, xtra_5prime_length=length_query_5prime)
-                    dict_Um[name_Un] = seq_Um
-
-                    seq_Tm = TrimmedMappedSequence(seq_Um)
-                    seq_Nf.names_T.append(name_Un)
-                    seq_Nf.categories_T.append('Tm')
-                    seq_Tm.names_N.append(seq_Nf.name)
-                    seq_Nf.starts_T_in_N.append(start_Tm_in_Nf)
-                    seq_Nf.stops_T_in_N.append(stop_Tm_in_Nf)
-                    dict_Tm[name_Un] = seq_Tm
-                else:
-                    for prev_name_T, prev_category_T in zip(seq_Nf.names_T[::-1], seq_Nf.categories_T[::-1]):
-                        # Ensure that Tm maps to Nf only once. Multiple targets can be created from
-                        # the same Nf for different 5' extensions. Tm are added after Tf and Tc to
-                        # the list of T in Nf.
-                        if seq_Tm.name == prev_name_T:
-                            break
-
-                        if prev_category_T != 'Tm':
-                            seq_Nf.names_T.append(seq_Tm.name)
-                            seq_Nf.categories_T.append('Tm')
-                            seq_Tm.names_N.append(seq_Nf.name)
-                            if length_target_5prime - query_start > 0:
-                                start_Tm_in_Nf = 0
-                            else:
-                                start_Tm_in_Nf = query_start - length_target_5prime
-                            seq_Nf.starts_T_in_N.append(start_Tm_in_Nf)
-                            seq_Nf.stops_T_in_N.append(stop_Tm_in_Nf)
-                            break
+                seq_Nf.names_T.append(name_Un)
+                seq_Nf.categories_T.append('Tm')
+                seq_Nf.starts_T_in_N.append(max(0, start_Un_in_Nf))
+                seq_Nf.stops_T_in_N.append(start_Un_in_Nf + len(seq_Un.string))
+                seq_Tm.names_N.append(name_Nf)
         self.progress.end()
 
         with open(self.analysis_summary_path, 'a') as f:
             f.write(self.get_summary_line("Time elapsed mapping tRNA fragments (min)", time.time() - start_time, is_time_value=True))
-
-
-    def restructure_fragment_match_table(self, match_df):
-        """Helper method for `map_fragments`."""
-        names_U = []
-        for query_name in match_df['query_name']:
-            # Sequence names in anvi'o cannot contain a hyphen.
-            name_U, length_U = query_name.split('-')
-            names_U.append(name_U)
-        match_df.loc[:, 'query_name'] = names_U
-
-        names_N = []
-        lengths_5prime = []
-        for target_name in match_df['target_name']:
-            name_N, length_5prime, index_5prime = target_name.split('-')
-            names_N.append(name_N)
-            lengths_5prime.append(int(length_5prime))
-        match_df.loc[:, 'target_name'] = names_N
-        match_df['length_5prime'] = lengths_5prime
 
 
     def report_mapping_statistics(self):
@@ -3316,17 +3585,17 @@ class TRNASeqDataset(object):
         info("Mean nonspecific mapped seqs per seq", round(mean_nonspec_Tm_Nf, 2))
         info("Mean specific mapped reads per seq", round(spec_reads_Nf, 2))
         info("Mean nonspecific mapped reads per seq", round(nonspec_reads_Nf, 2))
-        info(f"With specific mapping to 1-{MIN_LENGTH_LONG_5PRIME_EXTENSION} extra 5' nts", spec_short_5prime_Nf)
+        info(f"With specific mapping to 1-{MIN_LENGTH_LONG_5PRIME_EXTENSION - 1} extra 5' nts", spec_short_5prime_Nf)
         info(f"With specific mapping to ≥{MIN_LENGTH_LONG_5PRIME_EXTENSION} extra 5' nts", spec_long_5prime_Nf)
-        info(f"With nonspecific mapping to 1-{MIN_LENGTH_LONG_5PRIME_EXTENSION} extra 5' nts", nonspec_short_5prime_Nf)
+        info(f"With nonspecific mapping to 1-{MIN_LENGTH_LONG_5PRIME_EXTENSION - 1} extra 5' nts", nonspec_short_5prime_Nf)
         info(f"With nonspecific mapping to ≥{MIN_LENGTH_LONG_5PRIME_EXTENSION} extra 5' nts", nonspec_long_5prime_Nf)
 
         warning(None, "Mapped seq counts", lc='cyan')
         info("Specific seqs", count_spec_Tm)
         info("Specific reads", reads_spec_Tm)
-        info(f"Specific seqs with 1-{MIN_LENGTH_LONG_5PRIME_EXTENSION} extra 5' nts", spec_short_5prime_seq_Tm)
+        info(f"Specific seqs with 1-{MIN_LENGTH_LONG_5PRIME_EXTENSION - 1} extra 5' nts", spec_short_5prime_seq_Tm)
         info(f"Specific seqs with ≥{MIN_LENGTH_LONG_5PRIME_EXTENSION} extra 5' nts", spec_long_5prime_seq_Tm)
-        info(f"Specific reads with 1-{MIN_LENGTH_LONG_5PRIME_EXTENSION} extra 5' nts", spec_short_5prime_read_Tm)
+        info(f"Specific reads with 1-{MIN_LENGTH_LONG_5PRIME_EXTENSION - 1} extra 5' nts", spec_short_5prime_read_Tm)
         info(f"Specific reads with ≥{MIN_LENGTH_LONG_5PRIME_EXTENSION} extra 5' nts", spec_long_5prime_read_Tm)
         if not PROFILE_ABSENT_3PRIME_TERMINUS:
             info("Seqs only missing a 3' terminus", absent_3prime_terminus_seqs_Tm)
@@ -3413,279 +3682,120 @@ class TRNASeqDataset(object):
 
 
     def find_substitutions(self):
-        """Find sites of potential modification-induced substitutions."""
+        """Find sites of potential modification-induced substitutions.
+
+        An Nf to which others align seeds a cluster of similar Nf, unless it is already in an M. The
+        seed and the Nf that only differ from it by potential substitutions make an M. An Nf can be
+        in several clusters but only one M, so M are made in the rank order of their seeds, and an
+        Nf stays in the first M that it joins."""
         start_time = time.time()
-        pid = "Finding modification-induced substitutions"
-        self.progress.new(pid)
-        self.progress.update("...")
 
-        # Cluster Nf. Clusters agglomerate Nf that differ from at least one other Nf in the cluster
-        # by no more than 3 nts in 100 (by default) in a gapless end-to-end alignment with no
-        # clipping.
+        # Clusters agglomerate Nf that differ from at least one other Nf in the cluster by no more
+        # than 3 nts in 100 (by default) in a gapless end-to-end alignment with no clipping.
         dict_Nf = self.dict_Nf
-        names_Nf = []
-        strings_Nf = []
-        dict_Nf_feature_completeness = {}
-        for name_Nf, seq_Nf in dict_Nf.items():
-            names_Nf.append(name_Nf)
-            strings_Nf.append(seq_Nf.string)
-            dict_Nf_feature_completeness[name_Nf] = seq_Nf.has_complete_feature_set
-        self.progress.end()
-
-        agglomerator = Agglomerator(names_Nf, strings_Nf, num_threads=self.num_threads)
-        # Provide a priority function for seeding clusters that favors, in order:
-        # 1. Nf with a complete set of tRNA features,
-        # 2. longer Nf,
-        # 3. Nf with more alignments in the all-against-all search,
-        # 4. alphanumeric order of the Nf name.
-        agglomerator.agglomerate(max_mismatch_freq=self.agglom_max_mismatch_freq,
-                                 priority_function=lambda aligned_ref: (-dict_Nf_feature_completeness[aligned_ref.name],
-                                                                        -len(aligned_ref.seq_string),
-                                                                        -len(aligned_ref.alignments),
-                                                                        aligned_ref.name))
-        agglom_aligned_ref_dict = agglomerator.agglom_aligned_ref_dict
+        strings_Nf = [seq_Nf.string for seq_Nf in dict_Nf.values()]
+        agglomerator = Agglomerator(list(dict_Nf), strings_Nf)
+        agglomerator.align(max_mismatch_freq=self.agglom_max_mismatch_freq)
+        aligned_query_dict = agglomerator.aligned_query_dict
 
         pid = "Decomposing clusters"
         self.progress.new(pid)
         self.progress.update("...")
 
-        excluded_Nf_names = [] # used to exclude Nf from being considered as aligned queries in clusters (see below)
-        represent_Nb_names = [] # used to prevent the same M from being created twice
-        dict_name_Nb_M = defaultdict(list)
+        def get_rank(seq_Nf):
+            # Favor, in order:
+            # 1. Nf with a complete set of tRNA features,
+            # 2. longer Nf, not counting the 5'-G of tRNA-His, as other tRNAs with an extra 5' G and
+            #    a misread anticodon can be profiled as tRNA-His,
+            # 3. Nf with more specific reads,
+            # 4. Nf with more alignments in the all-against-all search,
+            # 5. alphanumeric order of the Nf name.
+            return (-seq_Nf.has_complete_feature_set,
+                    -(len(seq_Nf.string) - seq_Nf.has_His_G),
+                    -seq_Nf.spec_read_count,
+                    -len(aligned_query_dict[seq_Nf.name]),
+                    seq_Nf.name)
+
+        seqs_seed_Nf = sorted([dict_Nf[name] for name in aligned_query_dict], key=get_rank)
+
         dict_M = self.dict_M
-        num_processed_refs = -1
-        total_ref_count = len(agglom_aligned_ref_dict)
         decomposition_progress_interval = 1000
-        pp_total_ref_count = pp(total_ref_count)
-        for ref_name, aligned_ref in agglom_aligned_ref_dict.items():
-            num_processed_refs += 1
-            if num_processed_refs % decomposition_progress_interval == 0:
-                pp_progress_interval_end = pp(total_ref_count if num_processed_refs + decomposition_progress_interval > total_ref_count else num_processed_refs + decomposition_progress_interval)
+        total_seed_count = len(seqs_seed_Nf)
+        pp_total_seed_count = pp(total_seed_count)
+        for num_processed_seeds, seq_seed_Nf in enumerate(seqs_seed_Nf):
+            if num_processed_seeds % decomposition_progress_interval == 0:
+                pp_progress_interval_end = pp(min(num_processed_seeds + decomposition_progress_interval, total_seed_count))
                 self.progress.update_pid(pid)
-                self.progress.update(f"{pp(num_processed_refs + 1)}-{pp_progress_interval_end}/{pp_total_ref_count}")
+                self.progress.update(f"{pp(num_processed_seeds + 1)}-{pp_progress_interval_end}/{pp_total_seed_count}")
 
-            # A mod requires at least 3 different nts to be detected, and each Nf differs by at
-            # least 1 nt (mismatch or gap), so for a cluster to form an M, it must contain at least
-            # 3 Nf.
-            if len(aligned_ref.alignments) < 2:
+            if seq_seed_Nf.names_M:
                 continue
 
-            aligned_ref_length = len(aligned_ref.seq_string)
-            valid_aligned_queries = []
-            for alignment in aligned_ref.alignments:
-                # Nf should only align at the 3' end. Alignments to the interior of Nf can
-                # theoretically occur when the reference is a tRNA-tRNA chimera.
-                if aligned_ref_length != alignment.target_start + alignment.alignment_length:
-                    continue
+            names_other_Nf = agglomerator.get_cluster(seq_seed_Nf.name) - {seq_seed_Nf.name}
+            seqs_other_Nf = [dict_Nf[name] for name in names_other_Nf]
+            seqs_other_Nf.sort(key=lambda seq_Nf: (-len(seq_Nf.string), -seq_Nf.has_complete_feature_set, seq_Nf.name))
+            seqs_Nb, sub_positions = self.decompose_substitution_cluster([seq_seed_Nf] + seqs_other_Nf)
 
-                query_name = alignment.aligned_query.name
-                # The Nf query may have formed a M already. If the Nf had a complete feature
-                # profile, or if it was the same length as such a sequence, then it should not be
-                # able to form a longer M that would have 5' nts beyond the end of a complete
-                # feature profile. This is only relevant when nonspecific Nf membership of M is
-                # allowed, which is not currently the case.
-                if query_name in excluded_Nf_names:
-                    continue
+            # Nf already in an M are only removed now, as they help to show which positions
+            # distinguish tRNAs. Without them, the rest of a cluster can make an M that mixes tRNAs.
+            seqs_free_Nb = [seq_Nb for seq_Nb in seqs_Nb if not seq_Nb.names_M]
+            if sub_positions and len(seqs_free_Nb) < len(seqs_Nb):
+                seqs_Nb, sub_positions = self.decompose_substitution_cluster(seqs_free_Nb)
 
-                valid_aligned_queries.append(dict_Nf[query_name])
-
-            # Confirm that 2 or more queries passed the filters, so at least 3 Nf are still in the
-            # cluster.
-            if len(valid_aligned_queries) < 2:
-                continue
-
-            valid_aligned_queries.sort(key=lambda seq_Nf: (-len(seq_Nf.string), -seq_Nf.has_complete_feature_set, seq_Nf.name))
-            seqs_Nf = np.array([dict_Nf[ref_name]] + valid_aligned_queries)
-
-            self.decompose_substitution_cluster(seqs_Nf, represent_Nb_names, excluded_Nf_names, dict_name_Nb_M, dict_M)
-
-        # Remove nonspecific Nf from M. Treat the remaining Nf in M as a cluster, from which a new M
-        # may be generated.
-        dict_M_with_nonspec_Nb = {}
-        count_nonspec_Nb = 0
-        while dict_name_Nb_M:
-            name_Nb, seqs_M = dict_name_Nb_M.popitem()
-            if len(seqs_M) > 1:
-                count_nonspec_Nb += 1
-                for seq_M in seqs_M:
-                    seq_M.names_Nb.remove(name_Nb)
-                    dict_M_with_nonspec_Nb[seq_M.name] = seq_M
-
-        count_M_with_nonspec_Nb = 0
-        count_rejected_M = 0
-        for seq_M in dict_M_with_nonspec_Nb.values():
-            count_M_with_nonspec_Nb += 1
-            seqs_Nf = []
-            for name_Nb in seq_M.names_Nb:
-                seqs_Nf.append(dict_Nf[name_Nb])
-
-            if not seqs_Nf:
-                # All Nb were nonspecific.
-                count_rejected_M += 1
-                dict_M.pop(seq_M.name)
-                continue
-
-            try:
-                # Nf is no longer a representative Nf of a M ... for the time being -- M might be
-                # vindicated.
-                represent_Nb_names.remove(seqs_Nf[0].name)
-            except ValueError:
-                pass
-
-            dict_M.pop(seq_M.name)
-            found_M = self.decompose_substitution_cluster(np.array(seqs_Nf), represent_Nb_names, excluded_Nf_names, dict_name_Nb_M, dict_M)
-            if not found_M:
-                count_rejected_M += 1
+            if sub_positions:
+                seq_M = ModifiedSequence(seqs_Nb, sub_positions)
+                dict_M[seq_M.name] = seq_M
 
         with open(self.analysis_summary_path, 'a') as f:
             f.write(self.get_summary_line("Time elapsed finding modification-induced substitutions (min)", time.time() - start_time, is_time_value=True))
 
         self.progress.end()
 
-        if count_nonspec_Nb:
-            self.run.info_single(f"{pp(count_nonspec_Nb)} nonspecific norm seqs "
-                                 f"were found in {pp(count_M_with_nonspec_Nb)} candidate mod seqs, "
-                                 f"resulting in {pp(count_rejected_M)} rejected candidates",
-                                 cut_after=100, nl_before=2 if self.write_checkpoints else 0)
 
+    def decompose_substitution_cluster(self, seqs_Nf):
+        """Find the Nf in a cluster that differ from the first by potential substitutions alone.
 
-    def decompose_substitution_cluster(self, input_seqs_Nf, represent_Nb_names, excluded_Nf_names, dict_name_Nb_M, dict_M):
-        max_length_Nf = len(input_seqs_Nf[0].string)
-        seq_array = np.zeros((len(input_seqs_Nf), max_length_Nf), dtype=int)
-        # Rather than using the ASCII representation of each character, which saves some time in
-        # converting the sequence string to a numpy array, constrain the integer representation to
-        # the smallest possible range of integers to speed up the bincount method used to determine
-        # the number of unique nts at an alignment position.
-        for seq_index, seq_Nf in enumerate(input_seqs_Nf):
-            seq_array[seq_index, max_length_Nf - len(seq_Nf.string): ] += [NT_INT_DICT[nt] for nt in seq_Nf.string]
+        Positions with 3-4 different nts are potential modification-induced substitutions. Positions
+        with 2 nts are treated as SNVs that distinguish tRNAs, so only the Nf with the same nt as
+        the first are kept. Shorter Nf that do not reach such a position are dropped too, as they
+        can come from either tRNA. The Nf that are dropped can be found from other seeds.
 
-        # Find positions in the alignment with nt variability.
-        alignment_pos_uniq_nt_counts = (
-            np.bincount(
-                (seq_array + np.arange(max_length_Nf, dtype=int) * NUM_NT_BINS).ravel(),
-                minlength=max_length_Nf * NUM_NT_BINS
-            ).reshape(-1, NUM_NT_BINS)[:, 1:] != 0
-        ).sum(axis=1)
-        alignment_positions_3_4_nts = (alignment_pos_uniq_nt_counts > 2).nonzero()[0]
+        Parameters
+        ==========
+        seqs_Nf : list
+            Nf aligned at the 3' end, none longer than the first
 
-        # Modification-induced substitutions must have ≥ 3 nts.
-        if not alignment_positions_3_4_nts.size:
-            return False
+        Returns
+        =======
+        tuple
+            The list of Nf that are kept, and a tuple of the potential substitution positions in the
+            first Nf. Without positions, the Nf do not make an M.
+        """
+        length_M = len(seqs_Nf[0].string)
+        # Spaces fill the positions that shorter Nf do not reach.
+        aligned_strings = [seq_Nf.string.rjust(length_M) for seq_Nf in seqs_Nf]
+        nt_array = np.frombuffer(''.join(aligned_strings).encode(), dtype=np.uint8).reshape(-1, length_M)
+        seq_indices = np.arange(len(seqs_Nf))
 
-        alignment_positions_2_nts = (alignment_pos_uniq_nt_counts == 2).nonzero()[0]
-        clusters = deque(((seq_array, input_seqs_Nf, alignment_positions_3_4_nts), ))
-        for alignment_pos in alignment_positions_2_nts:
-            next_clusters = deque() # Make a new object with each iteration rather than clearing the same one
+        def count_uniq_nts(positions):
+            aligned_nts = nt_array[np.ix_(seq_indices, positions)]
+            return sum((aligned_nts == ord(nt)).any(axis=0).astype(int) for nt in UNAMBIG_NTS)
 
-            while clusters:
-                seq_array, seqs_Nf, alignment_positions_3_4_nts = clusters.pop()
+        uniq_nt_counts = count_uniq_nts(np.arange(length_M))
+        positions_2_nts = (uniq_nt_counts == 2).nonzero()[0]
+        positions_3_4_nts = (uniq_nt_counts > 2).nonzero()[0]
 
-                # A sub requires ≥ 3 different nts to be detected, and each Nf differs by ≥ 1 nt, so
-                # for a cluster to form an M it must contain ≥ 3 Nf.
-                if seqs_Nf.size < 3:
-                    continue
+        # Nf dropped at one position can leave fewer nts at others, so positions that began with 3-4
+        # nts can come to have 2.
+        for positions in (positions_2_nts, positions_3_4_nts):
+            uniq_nt_counts = count_uniq_nts(positions)
+            while (uniq_nt_counts == 2).any():
+                pos = positions[uniq_nt_counts == 2][0]
+                seq_indices = seq_indices[nt_array[seq_indices, pos] == nt_array[0, pos]]
+                uniq_nt_counts = count_uniq_nts(positions)
 
-                aligned_nts = seq_array[:, alignment_pos]
-                nt_counts = np.bincount(aligned_nts, minlength=NUM_NT_BINS)[1: ]
-
-                if (nt_counts != 0).sum() < 2:
-                    # There are now < 2 nts at the alignment position in the cluster under
-                    # consideration. 2 different nts are needed to distinguish SNVs.
-                    next_clusters.appendleft((seq_array, seqs_Nf, alignment_positions_3_4_nts))
-                    continue
-
-                # Add a new cluster for each SNV to the stack of clusters to process if: 1. the new
-                # cluster contains ≥ 3 Nf and 2. the longest Nf (with a complete feature profile, if
-                # applicable) in the new cluster has not yet formed an M.
-                represented_nts = nt_counts.nonzero()[0] + 1
-                for nt in represented_nts:
-                    split_cluster_seq_indices = (aligned_nts == nt).nonzero()[0]
-
-                    if split_cluster_seq_indices.size > 2:
-                        split_cluster_Nf_seqs = seqs_Nf[split_cluster_seq_indices]
-
-                        if split_cluster_Nf_seqs[0].name in represent_Nb_names:
-                            # Nf already seeded an M, which would be the same M, as the same
-                            # subcluster of Nf can be found in different agglomerations.
-                            continue
-
-                        next_clusters.appendleft((seq_array[split_cluster_seq_indices, :],
-                                                  split_cluster_Nf_seqs,
-                                                  alignment_positions_3_4_nts.copy()))
-
-            if next_clusters:
-                clusters = next_clusters
-            else:
-                return False
-
-        # Check alignment positions previously found to have 3-4 nts. Further split clusters when
-        # positions now have 2 nts.
-        next_clusters = deque()
-        while clusters:
-            seq_array, seqs_Nf, alignment_positions_3_4_nts = clusters.pop()
-            candidates_to_remove = []
-
-            for i, alignment_pos in enumerate(alignment_positions_3_4_nts):
-                aligned_nts = seq_array[:, alignment_pos]
-                nt_counts = np.bincount(aligned_nts, minlength=NUM_NT_BINS)[1: ]
-                # At least 3 different nts are needed at a position to predict a mod.
-                represented_nts = nt_counts.nonzero()[0] + 1
-                if represented_nts.size < 2:
-                    candidates_to_remove.append(i)
-                elif represented_nts.size == 2:
-                    candidates_to_remove.append(i)
-                    for nt in represented_nts:
-                        split_cluster_seq_indices = (aligned_nts == nt).nonzero()[0]
-
-                        # At least 3 Nf are needed, and the split cluster cannot have already formed
-                        # an M.
-                        if split_cluster_seq_indices.size > 2:
-                            split_cluster_Nf_seqs = seqs_Nf[split_cluster_seq_indices]
-
-                            if split_cluster_Nf_seqs[0].name in represent_Nb_names:
-                                continue
-
-                            clusters.appendleft((seq_array[split_cluster_seq_indices, :],
-                                                 split_cluster_Nf_seqs,
-                                                 np.delete(alignment_positions_3_4_nts, candidates_to_remove)))
-                    # Reevaluate previous alignment positions in the split clusters.
-                    break
-            else:
-                # At least 1 position was discounted as no longer having 3-4 different nts, but
-                # these positions had < 2 nts, and so did not cause the cluster to be split into new
-                # clusters. Therefore, do not cycle through the remaining positions again to find
-                # any more with < 3 nts.
-                if candidates_to_remove:
-                    next_clusters.appendleft((seqs_Nf, np.delete(alignment_positions_3_4_nts, candidates_to_remove)))
-                else:
-                    next_clusters.appendleft((seqs_Nf, alignment_positions_3_4_nts))
-
-        if not next_clusters:
-            return False
-        clusters = next_clusters
-
-        while clusters:
-            seqs_Nf, sub_positions = clusters.pop() # Nf should have retained their order
-            seqs_Nf = list(seqs_Nf) # Turn the array into a list
-            represent_Nf_seq = seqs_Nf[0]
-
-            represent_Nf_length = len(represent_Nf_seq.string)
-            represent_Nf_start_in_array = max_length_Nf - represent_Nf_length
-            sub_positions -= represent_Nf_start_in_array
-            seq_M = ModifiedSequence(seqs_Nf, tuple(sub_positions))
-
-            represent_Nb_names.append(represent_Nf_seq.name)
-            if represent_Nf_seq.has_complete_feature_set:
-                for seq_Nf in seqs_Nf:
-                    if len(seq_Nf.string) < represent_Nf_length:
-                        break
-                    excluded_Nf_names.append(seq_Nf.name)
-
-            for seq_Nf in seqs_Nf:
-                dict_name_Nb_M[seq_Nf.name].append(seq_M)
-
-            dict_M[seq_M.name] = seq_M
-            return True
+        sub_positions = tuple(positions_3_4_nts[uniq_nt_counts > 2])
+        return [seqs_Nf[seq_index] for seq_index in seq_indices], sub_positions
 
 
     def report_sub_stats(self):
@@ -3716,14 +3826,16 @@ class TRNASeqDataset(object):
         These seqs form *Ni* objects, which are incorporated into corresponding mod seq objects,
         notated *M*.
 
-        Nq are aligned to N with potential mod-induced subs comprising M, notated *Nb*. Vmatch
-        alignments are conducted with Nq as queries and Nb as targets and vice versa, with Nb as
-        queries and Nq as targets. Query seqs must be found fully in the target seq. M may be
-        shorter than Nq due to unknown, untrimmed 5' and 3' nts in Nq.
+        Nq are aligned to N with potential mod-induced subs comprising M, notated *Nb*. Alignments
+        are conducted with Nq as queries and Nb as targets and vice versa, with Nb as queries and Nq
+        as targets. Query seqs must be found fully in the target seq. M may be shorter than Nq due
+        to unknown, untrimmed 5' and 3' nts in Nq.
 
         Two pools of Nq are searched for indels:
         1. normalized seqs with a full feature profile and not assigned to M, notated *Nqf*, and
         2. normalized "non-tRNA" seqs with truncated tRNA profiles, notated *Nc*.
+        Then M are compared with each other. An M that is an indel variant of the tRNA of another M
+        joins it, and its Nb and Nq are treated as Nq of the other M.
 
         Why these two pools?
         1. Why are Nqf considered at all, when they have been successfully profiled, and therefore,
@@ -3746,140 +3858,75 @@ class TRNASeqDataset(object):
         pid = "Finding seqs with mod-induced indels"
         self.progress.new(pid)
 
-        # Write FASTA files of queries and targets to a temp dir used in running Vmatch. Do not
-        # allow the Vmatch driver to automatically remove the dir, as the FASTA file of Nq is used
-        # in multiple searches. The file of parsed output generated by the Vmatch driver must be
-        # removed between searches, as it would otherwise be appended by the next search.
-        temp_dir_path = filesnpaths.get_temp_directory_path()
-        parsed_output_path = os.path.join(temp_dir_path, 'parsed_output.tsv')
-        fasta_path_Nb = os.path.join(temp_dir_path, 'Nb.fa')
-        fasta_path_Nqf = os.path.join(temp_dir_path, 'Nqf.fa')
-
-        # Write a FASTA file of Nb.
-        self.progress.update_pid(pid)
-        self.progress.update("Writing FASTA of norm tRNA seqs with mod-induced subs")
-        count_Nb, max_length_M = self.write_fasta_Nb(fasta_path_Nb)
-
-        # Write a FASTA file of Nqf.
-        self.progress.update_pid(pid)
-        self.progress.update("Writing FASTA of norm tRNA seqs without mod-induced subs")
-        count_Nqf, max_length_Nqf = self.write_fasta_Nqf(fasta_path_Nqf)
+        align = partial(align_with_indels,
+                        max_indel_freq=self.max_indel_freq,
+                        left_buffer=self.left_indel_buffer,
+                        right_buffer=self.right_indel_buffer)
+        # Nq may have as many untrimmed 3' nts as the longest 3' terminus allowed in profiling. With
+        # more, Nb could align to the 5' part of a chimeric Nc, which is not counted as tRNA
+        # elsewhere.
+        max_overhang = self.max_length_3prime_terminus
+        results_dict = {}
 
         # Search Nqf against Nb.
-        self.progress.update_pid(pid)
         self.progress.update("Searching for norm tRNA seqs within mod tRNA seqs")
-        match_df = Vmatch(argparse.Namespace(match_mode='query_substring_with_indels',
-                                             fasta_db_file=fasta_path_Nb,
-                                             fasta_query_file=fasta_path_Nqf,
-                                             num_threads=self.num_threads,
-                                             query_chunk_size=count_Nqf // self.num_threads + 1 if count_Nqf < Vmatch.QUERY_CHUNK_SIZE_DEFAULT else 0,
-                                             max_edit_dist=math.ceil(max_length_Nqf * self.max_indel_freq),
-                                             min_ident=int(100 - 100 * self.max_indel_freq),
-                                             align_output_length=10, # This value is chosen to speed up alignment parsing in Vmatch output.
-                                             temp_dir=temp_dir_path,
-                                             keep_temp_dir=True,
-                                             edit_left_buffer=self.left_indel_buffer,
-                                             edit_right_buffer=self.right_indel_buffer)).search_queries()
-        self.organize_vmatch_driver_output(match_df, False)
-        os.remove(parsed_output_path)
-
-        results_dict = {}
+        strings_Nb = self.get_strings_Nb()
+        strings_Nqf = self.get_strings_Nqf()
+        match_df = align(strings_Nqf, strings_Nb)
+        self.organize_alignment_table(match_df, False)
         # The following method updates `results_dict`.
         count_Nqf_with_indels = self.process_Nq_with_indels(match_df, self.dict_Nf, results_dict, False)
         self.progress.end()
-        self.run.info_single("Completed indel search Stage 1/4: norm tRNA seqs within mod tRNA seqs", nl_before=2 if self.write_checkpoints else 0)
+        self.run.info_single("Completed indel search Stage 1/5: norm tRNA seqs within mod tRNA seqs", nl_before=2 if self.write_checkpoints else 0)
 
 
-        # Search Nb against Nqf.
+        # Search Nb against Nqf, excluding those in which indels were found.
         self.progress.new(pid)
-        if count_Nqf_with_indels:
-            # Indels were found in some Nqf, so rewrite the FASTA file of Nqf to exclude these.
-            self.progress.update("Writing FASTA of norm tRNA seqs without known mod-induced mutations")
-            count_Nqf, max_length_Nqf = self.write_fasta_Nqf(fasta_path_Nqf)
-
-        self.progress.update_pid(pid)
         self.progress.update("Searching for mod tRNA seqs within norm tRNA seqs")
-        match_df = Vmatch(argparse.Namespace(match_mode='query_substring_with_indels',
-                                             fasta_db_file=fasta_path_Nqf,
-                                             fasta_query_file=fasta_path_Nb,
-                                             num_threads=self.num_threads,
-                                             query_chunk_size=count_Nb // self.num_threads + 1 if count_Nb < Vmatch.QUERY_CHUNK_SIZE_DEFAULT else 0,
-                                             max_edit_dist=math.ceil(max_length_M * self.max_indel_freq),
-                                             min_ident=int(100 - 100 * self.max_indel_freq),
-                                             align_output_length=10,
-                                             temp_dir=temp_dir_path,
-                                             keep_temp_dir=True,
-                                             edit_left_buffer=self.left_indel_buffer,
-                                             edit_right_buffer=self.right_indel_buffer)).search_queries()
-        self.organize_vmatch_driver_output(match_df, True)
-        os.remove(parsed_output_path)
-
+        strings_Nqf = self.get_strings_Nqf()
+        match_df = align(strings_Nb, strings_Nqf, max_overhang=max_overhang)
+        self.organize_alignment_table(match_df, True)
         count_Nqf_with_indels += self.process_Nq_with_indels(match_df, self.dict_Nf, results_dict, True)
         self.progress.end()
-        self.run.info_single("Completed indel search Stage 2/4: mod tRNA seqs within norm tRNA seqs")
+        self.run.info_single("Completed indel search Stage 2/5: mod tRNA seqs within norm tRNA seqs")
 
-
-        # Write a FASTA file of Nc.
-        self.progress.new(pid)
-        self.progress.update("Writing FASTA of norm trunc seqs")
-        fasta_path_Nc = os.path.join(temp_dir_path, 'Nc.fa')
-        count_Nc, max_length_Nc = self.write_fasta_Nc(fasta_path_Nc)
 
         # Search Nc against Nb.
-        self.progress.update_pid(pid)
+        self.progress.new(pid)
         self.progress.update("Searching for trunc tRNA seqs within mod tRNA seqs")
-        match_df = Vmatch(argparse.Namespace(match_mode='query_substring_with_indels',
-                                             fasta_db_file=fasta_path_Nb,
-                                             fasta_query_file=fasta_path_Nc,
-                                             num_threads=self.num_threads,
-                                             query_chunk_size=count_Nc // self.num_threads + 1 if count_Nc < Vmatch.QUERY_CHUNK_SIZE_DEFAULT else 0,
-                                             max_edit_dist=math.ceil(max_length_Nc * self.max_indel_freq),
-                                             min_ident=int(100 - 100 * self.max_indel_freq),
-                                             align_output_length=10,
-                                             temp_dir=temp_dir_path,
-                                             keep_temp_dir=True,
-                                             edit_left_buffer=self.left_indel_buffer,
-                                             edit_right_buffer=self.right_indel_buffer)).search_queries()
-        self.organize_vmatch_driver_output(match_df, False)
-        os.remove(parsed_output_path)
-
+        strings_Nc = self.get_strings_Nc()
+        match_df = align(strings_Nc, strings_Nb)
+        self.organize_alignment_table(match_df, False)
         count_Nc_with_indels = self.process_Nq_with_indels(match_df, self.dict_Nc, results_dict, False)
         self.progress.end()
-        self.run.info_single("Completed indel search Stage 3/4: trunc tRNA seqs within mod tRNA seqs")
+        self.run.info_single("Completed indel search Stage 3/5: trunc tRNA seqs within mod tRNA seqs")
 
 
-        # Search Nb against Nc.
+        # Search Nb against Nc, excluding those in which indels were found.
         self.progress.new(pid)
-        if count_Nc_with_indels:
-            # Indels were found in some Nc, so rewrite the FASTA file of Nc to exclude these.
-            self.progress.update("Writing FASTA of norm trunc seqs without known mod-induced mutations")
-            count_Nc, max_length_Nc = self.write_fasta_Nc(fasta_path_Nc)
-
-        self.progress.update_pid(pid)
         self.progress.update("Searching for mod tRNA seqs within trunc tRNA seqs")
-        match_df = Vmatch(argparse.Namespace(match_mode='query_substring_with_indels',
-                                             fasta_db_file=fasta_path_Nc,
-                                             fasta_query_file=fasta_path_Nb,
-                                             num_threads=self.num_threads,
-                                             query_chunk_size=count_Nb // self.num_threads + 1 if count_Nb < Vmatch.QUERY_CHUNK_SIZE_DEFAULT else 0,
-                                             max_edit_dist=math.ceil(max_length_M * self.max_indel_freq),
-                                             min_ident=int(100 - 100 * self.max_indel_freq),
-                                             align_output_length=10,
-                                             temp_dir=temp_dir_path,
-                                             keep_temp_dir=True,
-                                             edit_left_buffer=self.left_indel_buffer,
-                                             edit_right_buffer=self.right_indel_buffer)).search_queries()
-        self.organize_vmatch_driver_output(match_df, True)
-        os.remove(parsed_output_path)
-
+        strings_Nc = self.get_strings_Nc()
+        match_df = align(strings_Nb, strings_Nc, max_overhang=max_overhang)
+        self.organize_alignment_table(match_df, True)
         count_Nc_with_indels += self.process_Nq_with_indels(match_df, self.dict_Nc, results_dict, True)
         self.progress.end()
-        self.run.info_single("Completed indel search Stage 4/4: mod tRNA seqs within trunc tRNA seqs")
+        self.run.info_single("Completed indel search Stage 4/5: mod tRNA seqs within trunc tRNA seqs")
+
+
+        # Search Nb against each other to find M that are indel variants of others. Nb that move to
+        # another M are counted with Nqf, as both are Nf.
+        self.progress.new(pid)
+        self.progress.update("Searching for mod tRNA seqs that are variants of others")
+        count_M = len(self.dict_M)
+        count_Nqf_with_indels += self.join_indel_variant_M(align, max_overhang, results_dict)
+        count_joined_M = count_M - len(self.dict_M)
+        self.progress.end()
+        self.run.info_single(f"Completed indel search Stage 5/5: mod tRNA seqs joined with others ({count_joined_M})")
 
 
         # Consolidate Nq differing by 5' and 3' extensions into a new Ni object.
         self.progress.new(pid)
-        self.progress.update("Finalizing norm seqs with indels")
+        self.progress.update("Finalizing norm seqs added in indel search")
         self.add_Ni_to_M(results_dict)
         self.progress.end()
 
@@ -3890,54 +3937,29 @@ class TRNASeqDataset(object):
         trnaseq_db.disconnect()
 
 
-    def write_fasta_Nb(self, fasta_path):
-        """This helper method for `find_indels` writes a FASTA file of Nb constituting M."""
-        count_Nb = 0
-        max_length_M = 0
-        dict_Nf = self.dict_Nf
-        with open(fasta_path, 'w') as fasta:
-            for name_M, seq_M in self.dict_M.items():
-                length_M = seq_M.length
-                for num_Nb, name_Nb in enumerate(seq_M.names_Nb):
-                    string_Nb = dict_Nf[name_Nb].string
-                    length_Nb = len(string_Nb)
-                    fasta.write(f">{name_M}_{num_Nb}_{length_M - length_Nb}\n{string_Nb}\n")
-                    count_Nb += 1
-                    if length_Nb > max_length_M:
-                        max_length_M = length_Nb
-        return count_Nb, max_length_M
+    def get_strings_Nb(self):
+        """This helper method for `find_indels` gets the strings of Nb constituting M. Keys are
+        tuples of the names of M and Nb and the start position of Nb in M."""
+        strings_Nb = {}
+        for name_M, seq_M in self.dict_M.items():
+            for name_Nb in seq_M.names_Nb:
+                string_Nb = self.dict_Nf[name_Nb].string
+                strings_Nb[name_M, name_Nb, seq_M.length - len(string_Nb)] = string_Nb
+        return strings_Nb
 
 
-    def write_fasta_Nqf(self, fasta_path):
-        """This helper method for `find_indels` writes a FASTA file of Nqf."""
-        count_Nqf = 0
-        max_length_Nqf = 0
-        with open(fasta_path, 'w') as fasta:
-            for name_Nf, seq_Nf in self.dict_Nf.items():
-                if not seq_Nf.names_M:
-                    string_Nf = seq_Nf.string
-                    length_Nf = len(string_Nf)
-                    fasta.write(f">{name_Nf}_{length_Nf}\n{string_Nf}\n")
-                    count_Nqf += 1
-                    if length_Nf > max_length_Nqf:
-                        max_length_Nqf = length_Nf
-        return count_Nqf, max_length_Nqf
+    def get_strings_Nqf(self):
+        """This helper method for `find_indels` gets the strings of Nqf, keyed by name."""
+        return {name_Nf: seq_Nf.string
+                for name_Nf, seq_Nf in self.dict_Nf.items() if not seq_Nf.names_M}
 
 
-    def write_fasta_Nc(self, fasta_path):
-        """This helper method for `find_indels` writes a FASTA file of Nc."""
-        max_length_Nc = 0
-        with open(fasta_path, 'w') as fasta:
-            for name_Nc, seq_Nc in self.dict_Nc.items():
-                string_Nc = seq_Nc.string
-                length_Nc = len(string_Nc)
-                fasta.write(f">{name_Nc}_{length_Nc}\n{string_Nc}\n")
-                if length_Nc > max_length_Nc:
-                    max_length_Nc = length_Nc
-        return len(self.dict_Nc), max_length_Nc
+    def get_strings_Nc(self):
+        """This helper method for `find_indels` gets the strings of Nc, keyed by name."""
+        return {name_Nc: seq_Nc.string for name_Nc, seq_Nc in self.dict_Nc.items()}
 
 
-    def organize_vmatch_driver_output(self, match_df, queries_are_Nb):
+    def organize_alignment_table(self, match_df, queries_are_Nb):
         """This helper method for `find_indels` organizes a table of alignment data for further
         analysis."""
         if queries_are_Nb:
@@ -3947,25 +3969,11 @@ class TRNASeqDataset(object):
             col_name_Nb = 'target_name'
             col_name_N = 'query_name'
 
-        names_M = []
-        starts_Nb_in_M = []
-        for defline in match_df[col_name_Nb]:
-            split_name = defline.split('_')
-            names_M.append('_'.join(split_name[: -2]))
-            starts_Nb_in_M.append(int(split_name[-1]))
-        match_df['M_name'] = names_M
-        match_df['Nb_start_in_M'] = starts_Nb_in_M
+        # Nb are identified by tuples from `get_strings_Nb`.
+        for index, col_name in enumerate(['M_name', 'Nb_name', 'Nb_start_in_M']):
+            match_df[col_name] = [identifier[index] for identifier in match_df[col_name_Nb]]
         match_df.drop(col_name_Nb, axis=1, inplace=True)
-
-        names_N = []
-        lengths_N = []
-        for defline in match_df[col_name_N]:
-            split_name = defline.split('_')
-            names_N.append('_'.join(split_name[: -1]))
-            lengths_N.append(int(defline.split('_')[-1]))
-        match_df['Nq_name'] = names_N
-        match_df['Nq_length'] = lengths_N
-        match_df.drop(col_name_N, axis=1, inplace=True)
+        match_df.rename({col_name_N: 'Nq_name'}, axis=1, inplace=True)
 
         if queries_are_Nb:
             match_df.rename({'query_start_in_target': 'Nb_start_in_Nq',
@@ -3984,10 +3992,10 @@ class TRNASeqDataset(object):
 
 
     def process_Nq_with_indels(self, match_df, dict_N, results_dict, queries_are_Nb):
-        """This helper method for `find_indels` finds indels in Nq from parsed Vmatch output. This
-        method is generalized to handle Nq (Nqf or Nc) as queries and Nb as targets (Nq length ≤ Nb
-        length in alignments) and vice versa (Nb as queries, Nq as targets, Nb length ≤ Nq length in
-        alignments).
+        """This helper method for `find_indels` finds indels in Nq from alignments. This method is
+        generalized to handle Nq (Nqf, Nc, or Nb of a variant M) as queries and Nb as targets (Nq
+        length ≤ Nb length in alignments) and vice versa (Nb as queries, Nq as targets, Nb length ≤
+        Nq length in alignments).
 
         A mod-induced insertion in Nq is a gap in Nb (or M), whereas a del in Nq corresponds to nts
         in Nb (or M). The position of an insertion in Nq or a del in M is marked as the first nt of
@@ -3995,103 +4003,26 @@ class TRNASeqDataset(object):
         position of the adjacent 5' nt."""
         count_of_Nq_with_indels = 0
         dict_M = self.dict_M
-        max_length_3prime_terminus = self.max_length_3prime_terminus
+        match_df = self.rank_indel_alignments(match_df, dict_N, queries_are_Nb)
         for name_Nq, match_df_Nq in match_df.groupby('Nq_name'):
-            names_M = match_df_Nq['M_name']
-            if len(set(names_M)) > 1:
-                # Ignore Nq with indels that can arise from multiple M for simplicity's sake. This
-                # can exclude real molecules with indels. For instance, a mod occurring next to a
-                # SNV that distinguishes two M could generate a del that removes the SNV in both M,
-                # resulting in a single Nq derived from two M.
-                continue
+            best_match = match_df_Nq.iloc[0]
+            name_M = best_match['M_name']
+            start_Nq_in_M = best_match['Nq_start_in_M']
+            stop_Nq_in_M = best_match['Nq_stop_in_M']
+            # Ni lacks the nts of Nq 5' of the most 5' alignment that places Nq the same way in M.
+            match_df_Nq = match_df_Nq[(match_df_Nq['M_name'] == name_M)
+                                      & (match_df_Nq['Nq_start_in_M'] == start_Nq_in_M)
+                                      & (match_df_Nq['Nq_stop_in_M'] == stop_Nq_in_M)]
+            xtra_5prime_Nq = match_df_Nq['Nb_start_in_Nq'].min() if queries_are_Nb else 0
+            # Alignments with the same Nb can be equally good but have indels at other positions.
+            match_df_Nq = match_df_Nq[(match_df_Nq['Nb_name'] == best_match['Nb_name'])
+                                      & (match_df_Nq['unmatched_nt_count'] == best_match['unmatched_nt_count'])]
 
-            # Ignore Nq that align to different places in M.
-            if queries_are_Nb:
-                # When searching Nb against Nq, the start position of Nq in M is ≤ 0.
-                starts_Nq_in_M = match_df_Nq['Nb_start_in_M'] - match_df_Nq['Nb_start_in_Nq']
-                if len(set(starts_Nq_in_M)) > 1:
-                    continue
-            else:
-                # When searching Nq against Nb, the start position of Nq in M is ≥ 0.
-                starts_Nq_in_M = match_df_Nq['Nq_start_in_Nb'] + match_df_Nq['Nb_start_in_M']
-                if len(set(starts_Nq_in_M)) > 1:
-                    continue
-
-            start_Nq_in_M = starts_Nq_in_M.iat[0]
-
-            insert_length_configs = []
-            sum_insert_lengths = []
-            for insert_length_config in match_df_Nq['insert_lengths']:
-                if insert_length_config:
-                    parsed_insert_length_config = tuple(map(int, insert_length_config.split(',')))
-                    insert_length_configs.append(parsed_insert_length_config)
-                    sum_insert_lengths.append(sum(parsed_insert_length_config))
-                else:
-                    insert_length_configs.append(tuple())
-                    sum_insert_lengths.append(0)
-            sum_insert_lengths = np.array(sum_insert_lengths)
-            del_length_configs = []
-            sum_del_lengths = []
-            for del_length_config in match_df_Nq['del_lengths']:
-                if del_length_config:
-                    parsed_del_length_config = tuple(map(int, del_length_config.split(',')))
-                    del_length_configs.append(parsed_del_length_config)
-                    sum_del_lengths.append(sum(parsed_del_length_config))
-                else:
-                    del_length_configs.append(tuple())
-                    sum_del_lengths.append(0)
-            sum_del_lengths = np.array(sum_del_lengths)
-
-            # If Nq length ≤ M length, Nq must align to the 3' end of M. If Nq length > M length, Nq
-            # must have the same number of extra 3' nts in all alignments.
-            stops_Nq_in_M = starts_Nq_in_M + match_df_Nq['Nq_length'] - sum_insert_lengths + sum_del_lengths
-
-            if len(set(stops_Nq_in_M)) > 1:
-                continue
-            stop_Nq_in_M = stops_Nq_in_M.iat[0]
-
-            name_M = names_M.iat[0]
-            try:
-                results_M_dict = results_dict[name_M]
-                seq_M = results_M_dict['M_name']['M_seq']
-            except KeyError:
-                results_M_dict = None
-                seq_M = dict_M[name_M]
-
-            if queries_are_Nb:
-                # Ensure that the 3' overhang of Nq in M does not exceed the maximum 3' terminus
-                # length allowed in profiling. This heuristic mainly addresses an inconsistency
-                # caused by chimeric Nc targets with a 5' part that is tRNA. The Nb query may align
-                # to the 5' part of the target, resulting in numerous extra 3' nts in Nc. Were these
-                # sequences allowed, this would be the only case in the workflow where the 5' part
-                # of a chimera is counted as tRNA.
-                if stop_Nq_in_M - seq_M.length > max_length_3prime_terminus:
-                    continue
-            else:
-                if stop_Nq_in_M != seq_M.length:
-                    continue
-
-            # Nq is now known to have indels. Their locations are to be determined.
+            # Nq joins M. The locations of its indels, if it has any, are to be determined.
+            seq_Nq = dict_N.pop(name_Nq)
             count_of_Nq_with_indels += 1
 
-            seq_Nq = dict_N.pop(name_Nq)
-            if not results_M_dict:
-                results_dict[name_M] = results_M_dict = {'M_seq': seq_M}
-                results_M_dict['Nq_seqs'] = []
-                results_M_dict['Nq_starts_in_M'] = []
-                results_M_dict['Nq_stops_in_M'] = []
-                results_M_dict['Nq_insert_starts'] = []
-                results_M_dict['M_insert_starts'] = []
-                results_M_dict['insert_lengths'] = []
-                results_M_dict['Nq_del_starts'] = []
-                results_M_dict['M_del_starts'] = []
-                results_M_dict['del_lengths'] = []
-
-            results_M_dict['Nq_seqs'].append(seq_Nq)
-            results_M_dict['Nq_starts_in_M'].append(start_Nq_in_M)
-            results_M_dict['Nq_stops_in_M'].append(stop_Nq_in_M)
-
-            indel_configs = []
+            indel_configs = set()
             if queries_are_Nb:
                 align_starts_in_Nq = match_df_Nq['Nb_start_in_Nq']
                 align_starts_in_Nb = [0] * len(match_df_Nq)
@@ -4111,54 +4042,119 @@ class TRNASeqDataset(object):
                                      match_df_Nq['Nb_start_in_M'],
                                      match_df_Nq['Nq_align_insert_starts'],
                                      match_df_Nq['Nb_align_insert_starts'],
-                                     insert_length_configs,
+                                     match_df_Nq['insert_lengths'],
                                      match_df_Nq['Nq_align_del_starts'],
                                      match_df_Nq['Nb_align_del_starts'],
-                                     del_length_configs):
-                indel_config = []
-                if align_insert_starts_Nq:
-                    indel_config.append(tuple(
-                        [align_insert_start_Nq + align_start_in_Nq for align_insert_start_Nq
-                         in map(int, align_insert_starts_Nq.split(','))]))
-                    indel_config.append(tuple(
-                        [align_insert_start_Nb + align_start_in_Nb + start_Nb_in_M for align_insert_start_Nb
-                         in map(int, align_insert_starts_Nb.split(','))]))
-                    indel_config.append(insert_lengths)
-                else:
-                    indel_config.append(tuple())
-                    indel_config.append(tuple())
-                    indel_config.append(tuple())
-                if align_del_starts_Nq:
-                    indel_config.append(tuple(
-                        [align_del_start_Nq + align_start_in_Nq for align_del_start_Nq
-                         in map(int, align_del_starts_Nq.split(','))]))
-                    indel_config.append(tuple(
-                        [align_del_start_Nb + align_start_in_Nb for align_del_start_Nb
-                         in map(int, align_del_starts_Nb.split(','))]))
-                    indel_config.append(del_lengths)
-                else:
-                    indel_config.append(tuple())
-                    indel_config.append(tuple())
-                    indel_config.append(tuple())
-                indel_configs.append(tuple(indel_config))
-            indel_configs = list(set(tuple(indel_configs)))
+                                     match_df_Nq['del_lengths']):
+                align_start_in_M = align_start_in_Nb + start_Nb_in_M
+                insert_starts_Nq = tuple(start + align_start_in_Nq
+                                         for start in align_insert_starts_Nq)
+                insert_starts_M = tuple(start + align_start_in_M
+                                        for start in align_insert_starts_Nb)
+                del_starts_Nq = tuple(start + align_start_in_Nq for start in align_del_starts_Nq)
+                del_starts_M = tuple(start + align_start_in_M for start in align_del_starts_Nb)
+                indel_configs.add((insert_starts_Nq,
+                                   insert_starts_M,
+                                   insert_lengths,
+                                   del_starts_Nq,
+                                   del_starts_M,
+                                   del_lengths))
 
             if len(indel_configs) > 1:
                 # Determine the configuration of indels in Nq from the different possibilities
                 # suggested by the alignments.
-                indel_config = self.select_indel_config(indel_configs, seq_M.sub_positions)
+                indel_config = self.select_indel_config(indel_configs, dict_M[name_M].sub_positions)
             else:
                 # Only one configuration of indels in N was found.
                 indel_config = indel_configs.pop()
 
-            results_M_dict['Nq_insert_starts'].append(indel_config[0])
-            results_M_dict['M_insert_starts'].append(indel_config[1])
-            results_M_dict['insert_lengths'].append(indel_config[2])
-            results_M_dict['Nq_del_starts'].append(indel_config[3])
-            results_M_dict['M_del_starts'].append(indel_config[4])
-            results_M_dict['del_lengths'].append(indel_config[5])
+            self.record_Nq_in_M(
+                results_dict, name_M, seq_Nq, start_Nq_in_M, stop_Nq_in_M, xtra_5prime_Nq, indel_config)
 
         return count_of_Nq_with_indels
+
+
+    def record_Nq_in_M(self, results_dict, name_M, seq_Nq, start_Nq_in_M, stop_Nq_in_M, xtra_5prime_Nq, indel_config):
+        """This helper method for `find_indels` records where Nq and its indels are in M."""
+        if name_M not in results_dict:
+            results_dict[name_M] = defaultdict(list)
+            results_dict[name_M]['M_seq'] = self.dict_M[name_M]
+        results_M_dict = results_dict[name_M]
+        results_M_dict['Nq_seqs'].append(seq_Nq)
+        results_M_dict['Nq_starts_in_M'].append(start_Nq_in_M)
+        results_M_dict['Nq_stops_in_M'].append(stop_Nq_in_M)
+        results_M_dict['Nq_xtra_5primes'].append(xtra_5prime_Nq)
+        results_M_dict['Nq_insert_starts'].append(indel_config[0])
+        results_M_dict['M_insert_starts'].append(indel_config[1])
+        results_M_dict['insert_lengths'].append(indel_config[2])
+        results_M_dict['Nq_del_starts'].append(indel_config[3])
+        results_M_dict['M_del_starts'].append(indel_config[4])
+        results_M_dict['del_lengths'].append(indel_config[5])
+
+
+    def rank_indel_alignments(self, match_df, dict_N, queries_are_Nb):
+        """This helper method for `process_Nq_with_indels` and `join_indel_variant_M` removes
+        alignments that do not show Nq to be a variant of M with indels, and sorts the others to put
+        the best one of each Nq first.
+
+        Nq can align with multiple M, as variants of a tRNA with indels can form M of their own. It
+        can align with multiple Nb of M, which can require different indels and so place Nq
+        differently in M. The best alignment is chosen by the following criteria, in order.
+        1. M has a complete feature profile.
+        2. M has more reads, making it a more likely source of Nq.
+        3. The alignment leaves fewer nts of Nq and M unmatched.
+        4. Nb has more reads. A rare Nb can place an indel away from its true position, which shifts
+           the nts between the two and adds false subs to M."""
+        dict_Nf = self.dict_Nf
+        dict_M = self.dict_M
+
+        insert_nt_counts = match_df['insert_lengths'].map(sum)
+        del_nt_counts = match_df['del_lengths'].map(sum)
+        if queries_are_Nb:
+            # Nq may start before M.
+            starts_Nq_in_M = match_df['Nb_start_in_M'] - match_df['Nb_start_in_Nq']
+            # Nq and M can both have nts 5' of Nb, which do not match.
+            unmatched_5prime_nt_counts = np.minimum(match_df['Nb_start_in_M'], match_df['Nb_start_in_Nq'])
+        else:
+            # Nq is found fully in Nb.
+            starts_Nq_in_M = match_df['Nq_start_in_Nb'] + match_df['Nb_start_in_M']
+            unmatched_5prime_nt_counts = 0
+        lengths_Nq = match_df['Nq_name'].map(lambda name_Nq: len(dict_N[name_Nq].string))
+        stops_Nq_in_M = starts_Nq_in_M + lengths_Nq - insert_nt_counts + del_nt_counts
+        match_df['Nq_start_in_M'] = starts_Nq_in_M
+        match_df['Nq_stop_in_M'] = stops_Nq_in_M
+        match_df['unmatched_nt_count'] = match_df['diff_count'] + unmatched_5prime_nt_counts
+        match_df['Nb_read_count'] = [dict_Nf[name_Nb].spec_read_count for name_Nb in match_df['Nb_name']]
+
+        dict_M_is_complete = {}
+        dict_M_read_count = {}
+        for name_M in match_df['M_name'].unique():
+            dict_M_is_complete[name_M] = bool(dict_Nf[name_M].has_complete_feature_set)
+            dict_M_read_count[name_M] = sum([dict_Nf[name_Nb].spec_read_count for name_Nb in dict_M[name_M].names_Nb])
+        match_df['M_is_complete'] = match_df['M_name'].map(dict_M_is_complete)
+        match_df['M_read_count'] = match_df['M_name'].map(dict_M_read_count)
+        if queries_are_Nb and dict_N is dict_Nf:
+            # Do not trim Nf that hold more of a tRNA than M or Nb: those that start before an
+            # incomplete M, and complete ones that start before Nb in M. Other Nf can have extra 5'
+            # nts before Nb.
+            are_Nq_complete = match_df['Nq_name'].map(
+                lambda name_Nq: bool(dict_Nf[name_Nq].has_complete_feature_set))
+            are_variants = (starts_Nq_in_M >= 0) | match_df['M_is_complete']
+            are_variants &= (unmatched_5prime_nt_counts == 0) | ~are_Nq_complete
+            match_df = match_df[are_variants]
+
+        # The names and the last criteria break ties, so the choice does not depend on the order of
+        # alignments.
+        sort_criteria = [('M_is_complete', False),
+                         ('M_read_count', False),
+                         ('M_name', True),
+                         ('unmatched_nt_count', True),
+                         ('Nb_read_count', False),
+                         ('Nb_name', True),
+                         ('Nq_start_in_M', True),
+                         ('Nq_stop_in_M', True)]
+        col_names, are_ascending = zip(*sort_criteria)
+        return match_df.sort_values(list(col_names), ascending=list(are_ascending))
 
 
     def select_indel_config(self, indel_configs, sub_positions):
@@ -4167,15 +4163,17 @@ class TRNASeqDataset(object):
         substitution configuration of M is selected. Fit is determined by the distance of indels to
         the closest substitution sites and the positions of indels relative to those substitutions
         -- when choosing between two indel candidates the same distance from a substitution, choose
-        the more 5' indel."""
+        the more 5' indel. Configurations that still tie are decided in favor of the most 5'."""
+        # Sorting puts the configuration with the most 5' indels first, so that it wins ties.
+        indel_configs = sorted(indel_configs)
         sum_sub_distances = []
         counts_5prime_indels = []
-        # Count the number of indels that occur to the 5' rather than 3' side of the closest sub.
-        count_5prime_indels = 0
-        for indel_config in indel_configs:
+        for _, M_insert_starts, _, _, M_del_starts, del_lengths in indel_configs:
+            # Count the number of indels that occur to the 5' rather than 3' side of the closest sub.
+            count_5prime_indels = 0
             # Analyze insertions.
             sum_sub_dist = 0
-            for insert_start_pos, insert_length in zip(indel_config[2], indel_config[3]):
+            for insert_start_pos in M_insert_starts:
                 insert_midpoint_pos = insert_start_pos + 0.5
                 sub_index = bisect_left(sub_positions, insert_midpoint_pos)
                 if sub_index == 0:
@@ -4195,7 +4193,7 @@ class TRNASeqDataset(object):
                         sum_sub_dist += sub_dist_5prime
 
             # Analyze deletions.
-            for del_start_pos, del_length in zip(indel_config[4], indel_config[5]):
+            for del_start_pos, del_length in zip(M_del_starts, del_lengths):
                 del_midpoint_pos = del_start_pos + (del_length - 1) / 2
                 sub_index = bisect_left(sub_positions, del_midpoint_pos)
                 if sub_index == 0:
@@ -4226,10 +4224,289 @@ class TRNASeqDataset(object):
                     # If multiple indel configurations somehow have both the same distance of indels
                     # from subs AND the same count of indels to the 5' side of the closest
                     # subs, then the first configuration is selected.
+                    max_5prime_indel_count = count_5prime_indels
                     selected_config_index = config_index
             config_index += 1
 
         return indel_configs[selected_config_index]
+
+
+    def join_indel_variant_M(self, align, max_overhang, results_dict):
+        """This helper method for `find_indels` joins M of the same tRNA that differ by an indel.
+
+        Nf with the same mod-induced indel align with each other without gaps, so the search for
+        subs can group them in an M of their own. This M is called a variant, and the M of the same
+        tRNA without the indel is its source. All Nb and Nq of the variant are moved to the source,
+        even Nb that do not fit it by themselves. The number of moved Nb is returned.
+
+        Different tRNAs can also differ by an indel, and these must stay apart. M is therefore only
+        treated as a variant if another M meets the following conditions.
+        1. The other M is the more likely tRNA and not a variant itself. As when an Nq fits multiple
+           M, a complete feature profile counts first, and then the number of specific reads.
+        2. Most of M fits the other M, but only with an indel. Each Nb of M is checked like an Nq,
+           and those that fit in this way must have at least three-fourths of the specific reads of
+           all Nb in M. Not all have to fit, as an Nb can have a sub that is not found in the other
+           M.
+        3. M has a worse feature profile, as defined in `is_profile_worse`. A mod-induced indel
+           usually damages the profile, while tRNAs that differ by an indel mostly do so in the D or
+           V loop, where the profile stays intact.
+
+        If there are similar tRNAs, multiple M can meet these conditions, but only the closest one
+        can be the source. This is the M that differs by the fewest nts from the Nb with the most
+        specific reads, out of those that fit.
+
+        Even if a possible source is found, M stays apart in the following cases.
+        1. Without an indel, the same Nb is even closer to an M that meets the first condition. M is
+           then better explained by mismatches than by an indel.
+        2. M extends beyond the 5' end of a source with an incomplete profile. M then holds more of
+           the tRNA than the source, and the extra nts would be cut.
+        3. Apart from indels, M and the source differ at a position without subs in either. As in
+           the search for subs, this is a sign of different tRNAs. Nb that do not fit the source
+           could then bring nts of another tRNA into it."""
+        dict_Nf = self.dict_Nf
+        dict_M = self.dict_M
+
+        # Align Nb with each other in the same way as Nqf and Nb.
+        strings_Nb = self.get_strings_Nb()
+        strings_Nq = {name_Nb: string_Nb for (_, name_Nb, _), string_Nb in strings_Nb.items()}
+        match_dfs = {}
+        for queries_are_Nb in (False, True):
+            if queries_are_Nb:
+                match_df = align(strings_Nb, strings_Nq, max_overhang=max_overhang)
+            else:
+                match_df = align(strings_Nq, strings_Nb)
+            self.organize_alignment_table(match_df, queries_are_Nb)
+            match_dfs[queries_are_Nb] = self.rank_indel_alignments(match_df, dict_Nf, queries_are_Nb)
+
+        # Find the M that each Nb only fits with an indel, and the unmatched nts in the best
+        # alignment.
+        dict_unmatched_nt_count = {}
+        pairs_without_indels = set()
+        for match_df in match_dfs.values():
+            for name_Nb, name_M, insert_lengths, del_lengths, count in zip(match_df['Nq_name'],
+                                                                           match_df['M_name'],
+                                                                           match_df['insert_lengths'],
+                                                                           match_df['del_lengths'],
+                                                                           match_df['unmatched_nt_count']):
+                pair = (name_Nb, name_M)
+                if not insert_lengths and not del_lengths:
+                    pairs_without_indels.add(pair)
+                dict_unmatched_nt_count[pair] = min(count, dict_unmatched_nt_count.get(pair, count))
+        dict_M_names_from_Nb_name = defaultdict(list)
+        for name_Nb, name_M in dict_unmatched_nt_count.keys() - pairs_without_indels:
+            dict_M_names_from_Nb_name[name_Nb].append(name_M)
+
+        dict_M_read_count = {}
+        dict_M_rank = {}
+        for name_M, seq_M in dict_M.items():
+            read_count = sum([dict_Nf[name_Nb].spec_read_count for name_Nb in seq_M.names_Nb])
+            dict_M_read_count[name_M] = read_count
+            dict_M_rank[name_M] = (not dict_Nf[name_M].has_complete_feature_set, -read_count, name_M)
+
+        count_of_moved_Nb = 0
+        names_possible_source_M = set()
+        for name_M in sorted(dict_M, key=dict_M_rank.get):
+            seq_M = dict_M[name_M]
+            dict_Nb_names_from_source_name = defaultdict(list)
+            for name_Nb in seq_M.names_Nb:
+                for name_source_M in dict_M_names_from_Nb_name[name_Nb]:
+                    if name_source_M in names_possible_source_M:
+                        dict_Nb_names_from_source_name[name_source_M].append(name_Nb)
+
+            possible_sources = []
+            for name_source_M, names_fitting_Nb in dict_Nb_names_from_source_name.items():
+                read_count = sum([dict_Nf[name_Nb].spec_read_count for name_Nb in names_fitting_Nb])
+                if read_count < 0.75 * dict_M_read_count[name_M]:
+                    continue
+                if not self.is_profile_worse(name_M, name_source_M):
+                    continue
+                # The Nb with the most specific reads decides how close the source is and where M
+                # and its indels are placed.
+                name_Nb = max(names_fitting_Nb, key=lambda name_Nb: dict_Nf[name_Nb].spec_read_count)
+                possible_sources.append((dict_unmatched_nt_count[(name_Nb, name_source_M)],
+                                         dict_M_rank[name_source_M],
+                                         name_source_M,
+                                         name_Nb))
+
+            positions_M_in_source = None
+            if possible_sources:
+                unmatched_nt_count, _, name_source_M, name_Nb = min(possible_sources)
+                if not self.is_closer_without_indels(name_Nb, unmatched_nt_count, names_possible_source_M):
+                    positions_M_in_source = self.align_variant_M(
+                        name_M, name_Nb, name_source_M, match_dfs, max_overhang)
+
+            if positions_M_in_source is None:
+                names_possible_source_M.add(name_M)
+            else:
+                self.move_variant_M(name_M, name_source_M, positions_M_in_source, match_dfs, results_dict)
+                count_of_moved_Nb += len(seq_M.names_Nb)
+
+        return count_of_moved_Nb
+
+
+    def is_profile_worse(self, name_M, name_source_M):
+        """This helper method for `join_indel_variant_M` checks if the feature profile of M is worse
+        than that of a possible source, or equally good but incomplete with another anticodon.
+
+        A worse profile has more unconserved and unpaired nts. These are only counted in the
+        features that both profiles have, as an incomplete profile lacks features at the 5' end. In
+        an incomplete profile, an indel can also shift the anticodon without adding such nts. A
+        complete profile that is equally good with another anticodon is more likely that of another
+        tRNA. A missing anticodon does not count as another one, as an incomplete profile may not
+        reach the anticodon."""
+        dict_U = ChainMap(self.dict_Uf, self.dict_Us)
+        seq_U = dict_U[name_M]
+        seq_source_U = dict_U[name_source_M]
+        shared_feature_count = min(len(seq_U.feature_starts), len(seq_source_U.feature_starts))
+        flaw_counts = []
+        for seq in (seq_U, seq_source_U):
+            start = seq.feature_starts[-shared_feature_count]
+            if isinstance(start, tuple):
+                # A stem has the starts of both strands.
+                start = start[0]
+            flaw_positions = [info[0] for info in seq.unconserved_info + seq.unpaired_info]
+            flaw_counts.append(sum([position >= start for position in flaw_positions]))
+        flaw_count, source_flaw_count = flaw_counts
+        if flaw_count != source_flaw_count:
+            return flaw_count > source_flaw_count
+        if self.dict_Nf[name_M].has_complete_feature_set:
+            return False
+        if not seq_U.anticodon_string or not seq_source_U.anticodon_string:
+            return False
+        return seq_U.anticodon_string != seq_source_U.anticodon_string
+
+
+    def is_closer_without_indels(self, name_Nb, unmatched_nt_count, names_M):
+        """This helper method for `join_indel_variant_M` checks if Nb aligns without indels to an Nb
+        of the given M with fewer mismatches than the nts that are unmatched in its alignment to a
+        possible source. Shorter Nb of these M are left out, as they do not cover all of Nb."""
+        string_Nb = self.dict_Nf[name_Nb].string
+        for name_M in names_M:
+            for name_other_Nb in self.dict_M[name_M].names_Nb:
+                string_other_Nb = self.dict_Nf[name_other_Nb].string
+                if len(string_other_Nb) < len(string_Nb):
+                    continue
+                aligned_string = string_other_Nb[-len(string_Nb): ]
+                if sum([nt != other_nt for nt, other_nt in zip(string_Nb, aligned_string)]) < unmatched_nt_count:
+                    return True
+        return False
+
+
+    def process_variant_Nb(self, names_Nb, name_source_M, match_dfs, dict_N, results_dict):
+        """This helper method for `join_indel_variant_M` places Nb of M in a possible source by the
+        same rules as Nq. Nb that fit the source are moved from `dict_N` to `results_dict`."""
+        for queries_are_Nb, match_df in match_dfs.items():
+            names_left = [name_Nb for name_Nb in names_Nb if name_Nb in dict_N]
+            is_match = match_df['Nq_name'].isin(names_left) & (match_df['M_name'] == name_source_M)
+            self.process_Nq_with_indels(match_df[is_match].copy(), dict_N, results_dict, queries_are_Nb)
+
+
+    def align_variant_M(self, name_M, name_Nb, name_source_M, match_dfs, max_overhang):
+        """This helper method for `join_indel_variant_M` aligns M to a possible source, by way of an
+        Nb that fits the source. M is aligned without indels if this is as good, since an insertion
+        and a deletion can hide a sub that distinguishes two tRNAs.
+
+        The position in the source of each nt of M is returned, as found by `get_aligned_positions`.
+        The positions continue beyond the 3' end of M, where Nq can have untrimmed nts. None is
+        returned if M starts before a source with an incomplete profile, or if the two differ at a
+        position that is not a sub position of either."""
+        dict_Nf = self.dict_Nf
+        seq_M = self.dict_M[name_M]
+        seq_source_M = self.dict_M[name_source_M]
+
+        # M may turn out not to be a variant, so Nb is not taken from `self.dict_Nf` yet.
+        dict_Nb = {name_Nb: dict_Nf[name_Nb]}
+        results_dict = {}
+        self.process_variant_Nb([name_Nb], name_source_M, match_dfs, dict_Nb, results_dict)
+        results_source_dict = results_dict[name_source_M]
+
+        start_Nb_in_M = seq_M.length - len(dict_Nf[name_Nb].string)
+        start_Nb_in_source = results_source_dict['Nq_starts_in_M'][0]
+        positions_M_in_source = get_aligned_positions(
+            seq_M.length + max_overhang,
+            start_Nb_in_source - start_Nb_in_M,
+            [start + start_Nb_in_M for start in results_source_dict['Nq_insert_starts'][0]],
+            results_source_dict['insert_lengths'][0],
+            [start + start_Nb_in_M for start in results_source_dict['Nq_del_starts'][0]],
+            results_source_dict['del_lengths'][0])
+        string_M = dict_Nf[name_M].string
+        string_source_M = dict_Nf[name_source_M].string
+        positions_M_in_source = choose_alignment(string_M, string_source_M, positions_M_in_source)
+
+        if positions_M_in_source[0] < 0 and not dict_Nf[name_source_M].has_complete_feature_set:
+            return None
+
+        for position_in_M, (nt, position_in_source) in enumerate(zip(string_M, positions_M_in_source)):
+            if not 0 <= position_in_source < seq_source_M.length or nt == string_source_M[position_in_source]:
+                continue
+            if position_in_M not in seq_M.sub_positions and position_in_source not in seq_source_M.sub_positions:
+                return None
+        return positions_M_in_source
+
+
+    def move_variant_M(self, name_M, name_source_M, positions_M_in_source, match_dfs, results_dict):
+        """This helper method for `join_indel_variant_M` moves the Nb and Nq of a variant M to its
+        source, where they are treated as Nq.
+
+        N are placed by the alignment of the two M. Nb that fit the source can also be aligned to it
+        by themselves, like Nqf, since the indels are not always at the same position in all Nb of
+        M. The alignment with fewer differences is used. An alignment without indels is used if it
+        is as good, since the indels of an Nq in M and those of M in the source can cancel out. The
+        5' nts of an Nq that were cut to fit M stay cut, since they are often not from the tRNA and
+        could add false subs.
+
+        An Nq can also have indels from both alignments, and together these can exceed
+        `max_indel_freq`. The Nq is still kept, since it fits M within the limit, and M fits the
+        source."""
+        dict_Nf = self.dict_Nf
+        seq_M = self.dict_M.pop(name_M)
+        dict_Nb = {name_Nb: dict_Nf.pop(name_Nb) for name_Nb in seq_M.names_Nb}
+
+        # Find the position in M of each nt of N.
+        N_in_M = [(seq_Nb, np.arange(seq_M.length - len(seq_Nb.string), seq_M.length))
+                  for seq_Nb in dict_Nb.values()]
+        if name_M in results_dict:
+            N_in_M += self.get_Nq_positions(results_dict.pop(name_M))
+
+        results_Nb_dict = {}
+        self.process_variant_Nb(seq_M.names_Nb, name_source_M, match_dfs, dict_Nb, results_Nb_dict)
+        dict_Nb_positions = {seq_Nb.name: positions for seq_Nb, positions
+                             in self.get_Nq_positions(results_Nb_dict[name_source_M])}
+
+        string_source_M = dict_Nf[name_source_M].string
+        for seq_N, positions_in_M in N_in_M:
+            string_N = seq_N.string
+            alignments = [np.where(positions_in_M >= 0, positions_M_in_source[positions_in_M], -1)]
+            if seq_N.name in dict_Nb_positions:
+                alignments.insert(0, dict_Nb_positions[seq_N.name])
+            positions = choose_alignment(string_N, string_source_M, *alignments)
+
+            xtra_5prime_N = np.argmax(positions >= 0)
+            self.record_Nq_in_M(results_dict,
+                                name_source_M,
+                                seq_N,
+                                positions[xtra_5prime_N] - xtra_5prime_N,
+                                positions[-1] + 1,
+                                xtra_5prime_N,
+                                get_indel_config(positions))
+
+
+    def get_Nq_positions(self, results_M_dict):
+        """This helper method for `move_variant_M` finds the position in M of each nt of its Nq.
+        Inserted nts and 5' nts that are cut to fit M have negative numbers. A tuple of Nq and an
+        array of positions is returned for each Nq."""
+        Nq_positions = []
+        for seq_Nq, start_Nq_in_M, xtra_5prime_Nq, *indels in zip(results_M_dict['Nq_seqs'],
+                                                                  results_M_dict['Nq_starts_in_M'],
+                                                                  results_M_dict['Nq_xtra_5primes'],
+                                                                  results_M_dict['Nq_insert_starts'],
+                                                                  results_M_dict['insert_lengths'],
+                                                                  results_M_dict['Nq_del_starts'],
+                                                                  results_M_dict['del_lengths']):
+            positions = get_aligned_positions(len(seq_Nq.string), start_Nq_in_M, *indels)
+            positions[: xtra_5prime_Nq] = -1
+            Nq_positions.append((seq_Nq, positions))
+        return Nq_positions
 
 
     def add_Ni_to_M(self, results_dict):
@@ -4238,6 +4515,7 @@ class TRNASeqDataset(object):
         for name_M, results_M_dict in results_dict.items():
             names_Ni, starts_Ni_in_M = self.make_Ni(results_M_dict, dict_Ni_string)
             seq_M = results_M_dict['M_seq']
+            seq_M.names_Nq = tuple([seq_Nq.name for seq_Nq in results_M_dict['Nq_seqs']])
             seq_M.names_Ni = tuple(names_Ni)
             seq_M.starts_Ni_in_M = tuple(starts_Ni_in_M)
 
@@ -4245,14 +4523,16 @@ class TRNASeqDataset(object):
     def make_Ni(self, results_M_dict, dict_Ni_string):
         """Given an M with mapped Nq containing indels, make Ni from Nq.
 
-        Nq may be Nqf or Nc. Each Nqf must contain ≥ 1 Tf, each of which is formed from ≥ 1 Uf.
-        Each Nc must contain ≥ 1 Tc, each of which is formed from 1 Uc. Some Nq may contain Tm,
-        each of which can only contain 1 Um. Uf/Uc are adjusted for extra 5'/3' nts, forming new Uip
-        objects. Uip are pooled and trimmed, forming new Tip. 3' dereplication of Tip strings
-        produces clusters of Tip in each new Ni. Ni strings are *already known* from mapping Nq to
-        M (Nb). Ni objects can then be instantiated from their component Tip objects. Tim objects,
-        derived from Tm adjusted for extra 5'/3' nts, are then added to Ni. Tim membership in Ni
-        was known from the relation of Nq to Ni: Tm are part of Nq, and each Tm yields one Tim."""
+        Nq may be Nqf, Nc, or the Nb of an M that joined this one. Each Nf must contain ≥ 1 Tf, each
+        of which is formed from ≥ 1 Uf. Each Nc must contain ≥ 1 Tc, each of which is formed from 1
+        Uc. Some Nq may contain Tm, each of which can only contain 1 Um. Uf/Uc are adjusted for
+        extra 5'/3' nts, forming new Uip objects. Uip are pooled and trimmed, forming new Tip. 3'
+        dereplication of Tip strings produces clusters of Tip in each new Ni. Ni strings are
+        *already known* from mapping Nq to M (Nb). Ni objects can then be instantiated from their
+        component Tip objects. Tim objects, derived from Tm adjusted for extra 5'/3' nts, are then
+        added to Ni. Tim membership in Ni was known from the relation of Nq to Ni: Tm are part of
+        Nq, and each Tm yields one Tim, trimmed as in the first Nq holding Tm. The Tim joins each Ni
+        ending in the trimmed string of an Nq in which Tm is trimmed the same way."""
         # Indels have not been added to M, which only has subs.
         seq_M = results_M_dict['M_seq']
         # From the search against M, Nq may have been found to have extra 5'/3' nts. The following
@@ -4260,24 +4540,18 @@ class TRNASeqDataset(object):
         strings_Ni = []
         xtra_5primes_Nq = []
         xtra_3primes_Nq = []
-        starts_Ni_in_M = []
         length_M = seq_M.length
 
-        # Relate Tip strings to lists of Uip objects.
-        dict_Uip_in_Tip = defaultdict(list)
-        # Relate Ni strings to Tim objects.
-        dict_Uim_Tim_in_Ni = defaultdict(list)
-        # Relate Ti strings to their start positions in Ni.
-        dict_Ti_start_in_Ni = {}
-        dict_Ti_strings_from_T_name = defaultdict(list)
-        excluded_Ti_strings = []
-        for seq_Nq, start_Nq_in_M, stop_Nq_in_M in zip(results_M_dict['Nq_seqs'],
-                                                       results_M_dict['Nq_starts_in_M'],
-                                                       results_M_dict['Nq_stops_in_M']):
+        # Relate Tp names to the Tip strings and Uip made from Tp.
+        dict_Uip_from_Tp = {}
+        # Relate Tm names to the Uim and Tim made from Tm and the starts of Tim in the trimmed
+        # strings of the Nq holding Tm.
+        dict_Tim = {}
+        for seq_Nq, stop_Nq_in_M, xtra_5prime_Nq in zip(results_M_dict['Nq_seqs'],
+                                                        results_M_dict['Nq_stops_in_M'],
+                                                        results_M_dict['Nq_xtra_5primes']):
             string_Nq = seq_Nq.string
             length_Nq = len(string_Nq)
-            # If Nq has 5' nts overhanging M, the start position of Nq in M is negative.
-            xtra_5prime_Nq = -start_Nq_in_M if start_Nq_in_M < 0 else 0
             # If Nq has 3' nts overhanging M, indicating an adjustment is needed in the 3'
             # terminus, the stop position of Nq in M lies beyond the length of M.
             xtra_3prime_Nq = stop_Nq_in_M - length_M if stop_Nq_in_M > length_M else 0
@@ -4286,53 +4560,64 @@ class TRNASeqDataset(object):
             strings_Ni.append(string_Ni)
             xtra_5primes_Nq.append(xtra_5prime_Nq)
             xtra_3primes_Nq.append(xtra_3prime_Nq)
-            starts_Ni_in_M.append(start_Nq_in_M + xtra_5prime_Nq)
 
             self.process_T_in_Nq(seq_Nq,
                                  string_Ni,
                                  xtra_5prime_Nq,
                                  xtra_3prime_Nq,
-                                 dict_Ti_start_in_Ni,
-                                 dict_Uip_in_Tip,
-                                 dict_Uim_Tim_in_Ni,
-                                 dict_Ti_strings_from_T_name,
-                                 excluded_Ti_strings)
+                                 dict_Uip_from_Tp,
+                                 dict_Tim)
 
-        # 3' dereplicate Tip to form Ni clusters and then Ni objects.
-        seqs_Tip = []
+        # Pool Uip by Tip string and by whether other N hold their T.
+        dict_Uip_in_Tip = defaultdict(lambda: {False: [], True: []})
+        for string_Tip, seqs_Uip, from_nonspec_T in dict_Uip_from_Tp.values():
+            dict_Uip_in_Tip[string_Tip][from_nonspec_T] += seqs_Uip
+
+        # 3' dereplicate Tip strings to form Ni clusters and then Ni objects. A string can have a Tip
+        # from specific T and a Tip from nonspecific T.
+        seqs_Tip_of_strings = []
+        # Ti are named after a U in them, so Ti made from the same T in Nq of different M can share a
+        # name. `dict_Ti` and `dict_Ui` keep only the last of these, so the trimmed and unique
+        # sequence tables of the database lack the others. Ni and M coverages, found from the Ti and
+        # Ui objects themselves, are unaffected.
         dict_Ti = self.dict_Ti
         dict_Ui = self.dict_Ui
-        for string_Tip, seqs_Uip in dict_Uip_in_Tip.items():
-            if string_Tip in excluded_Ti_strings:
-                # Different Tip strings were found to originate from the same T.
-                pass
-            else:
-                seq_Tip = TrimmedIndelSequence(string_Tip, seqs_Uip)
+        dict_Ui_in_Ti = {}
+        for string_Tip, dict_Uip_by_specificity in dict_Uip_in_Tip.items():
+            seqs_Tip = []
+            for from_nonspec_T, seqs_Uip in dict_Uip_by_specificity.items():
+                if not seqs_Uip:
+                    continue
+                seq_Tip = TrimmedIndelSequence(string_Tip, seqs_Uip, from_nonspec_T)
                 seqs_Tip.append(seq_Tip)
                 dict_Ti[seq_Tip.name] = seq_Tip
+                dict_Ui_in_Ti[seq_Tip.name] = seqs_Uip
                 for seq_Uip in seqs_Uip:
                     dict_Ui[seq_Uip.name] = seq_Uip
+            seqs_Tip_of_strings.append(seqs_Tip)
 
-        names_Tip = [seq_Tip.name for seq_Tip in seqs_Tip]
-        reverse_Tip_strings = [seq_Tip.string[::-1] for seq_Tip in seqs_Tip]
-        extras_Tip = [(seq_Tip, dict_Ti_start_in_Ni[seq_Tip.string]) for seq_Tip in seqs_Tip]
-        clusters = Dereplicator(names_Tip, reverse_Tip_strings, extras=extras_Tip).prefix_dereplicate()
+        names_Tip = [seqs_Tip[0].name for seqs_Tip in seqs_Tip_of_strings]
+        reverse_Tip_strings = [seqs_Tip[0].string[::-1] for seqs_Tip in seqs_Tip_of_strings]
+        clusters = Dereplicator(names_Tip, reverse_Tip_strings, extras=seqs_Tip_of_strings).prefix_dereplicate()
         names_Ni = []
+        starts_Ni_in_M = []
+        seqs_Ni = []
+        seqs_Ti_in_Ni = []
         dict_Ni = self.dict_Ni
         for cluster in clusters:
-            seqs_Tip = []
-            starts_Tip_in_Ni = []
-            for extra in cluster.member_extras:
-                seqs_Tip.append(extra[0])
-                starts_Tip_in_Ni.append(extra[1])
+            seqs_Tip = [seq_Tip for seqs_Tip_of_string in cluster.member_extras for seq_Tip in seqs_Tip_of_string]
             string_Ni = seqs_Tip[0].string
+            length_Ni = len(string_Ni)
+            # Tip are 3' subseqs of Ni.
+            starts_Tip_in_Ni = [length_Ni - len(seq_Tip.string) for seq_Tip in seqs_Tip]
             index_Ni = strings_Ni.index(string_Ni)
             xtra_5prime_Nq = xtra_5primes_Nq[index_Ni]
+            start_Ni_in_M = results_M_dict['Nq_starts_in_M'][index_Ni] + xtra_5prime_Nq
             # Find the positions of insertions in Ni adjusting for extra 5' nts.
             insert_starts_Ni = tuple([insert_start_Nq - xtra_5prime_Nq for insert_start_Nq in results_M_dict['Nq_insert_starts'][index_Ni]])
             # Find the positions of deletions in Ni adjusting for extra 5' nts.
             del_starts_Ni = tuple([del_start_Nq - xtra_5prime_Nq for del_start_Nq in results_M_dict['Nq_del_starts'][index_Ni]])
-            contains_anticodon = self.check_normalized_indel_sequence_for_anticodon(seq_M, starts_Ni_in_M[index_Ni])
+            contains_anticodon = self.check_normalized_indel_sequence_for_anticodon(seq_M, start_Ni_in_M)
             seq_Ni = NormalizedIndelSequence(string_Ni,
                                              seqs_Tip,
                                              starts_Tip_in_Ni,
@@ -4346,20 +4631,46 @@ class TRNASeqDataset(object):
                                              contains_anticodon)
             # Add Tim to Ni.
             seqs_Tim = []
-            try:
-                for seq_Uim, seq_Tim, start_Tim_in_Ni in dict_Uim_Tim_in_Ni[string_Ni]:
-                    if seq_Tim.string not in excluded_Ti_strings:
+            for seq_Uim, seq_Tim, starts_Tim_in_Nq_Ni in dict_Tim.values():
+                for string_Nq_Ni, start_Tim_in_Nq_Ni in starts_Tim_in_Nq_Ni.items():
+                    if string_Ni.endswith(string_Nq_Ni):
                         name_Tim = seq_Tim.name
+                        seqs_Tim.append(seq_Tim)
+                        seq_Tim.names_N.append(seq_Ni.name)
                         seq_Ni.names_T.append(name_Tim)
-                        seq_Ni.starts_T_in_N.append(start_Tim_in_Ni)
+                        seq_Ni.starts_T_in_N.append(length_Ni - len(string_Nq_Ni) + start_Tim_in_Nq_Ni)
                         dict_Ui[name_Tim] = seq_Uim
                         dict_Ti[name_Tim] = seq_Tim
-            except KeyError:
-                # Ni does not contain any Tim.
-                pass
-            seq_Ni.init(seqs_Tip + seqs_Tim, self.dict_Ui)
+                        dict_Ui_in_Ti[name_Tim] = [seq_Uim]
+                        break
             dict_Ni[seq_Ni.name] = seq_Ni
             names_Ni.append(seq_Ni.name)
+            starts_Ni_in_M.append(start_Ni_in_M)
+            seqs_Ni.append(seq_Ni)
+            seqs_Ti_in_Ni.append(seqs_Tip + seqs_Tim)
+
+        # Ni aligned without indels, or taken from a variant M, can have mismatches. Add these to
+        # the subs of M.
+        string_M = self.dict_Nf[seq_M.name].string
+        sub_positions = set(seq_M.sub_positions)
+        for seq_Ni, start_Ni_in_M in zip(seqs_Ni, starts_Ni_in_M):
+            positions = get_aligned_positions(len(seq_Ni.string),
+                                              start_Ni_in_M,
+                                              seq_Ni.insert_starts_Ni,
+                                              seq_Ni.insert_lengths,
+                                              seq_Ni.del_starts_Ni,
+                                              seq_Ni.del_lengths)
+            for position, nt_Ni in zip(positions.tolist(), seq_Ni.string):
+                if position >= 0 and nt_Ni != string_M[position]:
+                    sub_positions.add(position)
+        seq_M.sub_positions = tuple(sorted(sub_positions))
+
+        # Ti can be in more than one Ni of M, so the specificity of Ti is only known once all Ni of
+        # M are formed.
+        dict_Ti_with_Ui_in_Ni = self.dict_Ti_with_Ui_in_Ni
+        for seq_Ni, seqs_Ti in zip(seqs_Ni, seqs_Ti_in_Ni):
+            seq_Ni.init(seqs_Ti, dict_Ui)
+            dict_Ti_with_Ui_in_Ni[seq_Ni.name] = [(seq_Ti, dict_Ui_in_Ti[seq_Ti.name]) for seq_Ti in seqs_Ti]
 
         return names_Ni, starts_Ni_in_M
 
@@ -4369,11 +4680,8 @@ class TRNASeqDataset(object):
                         string_Ni,
                         xtra_5prime_Nq,
                         xtra_3prime_Nq,
-                        dict_Ti_start_in_Ni,
-                        dict_Uip_in_Tip,
-                        dict_Uim_Tim_in_Ni,
-                        dict_Ti_strings_from_T_name,
-                        excluded_Ti_strings):
+                        dict_Uip_from_Tp,
+                        dict_Tim):
         """Process T in an Nq mapped to M with indels. Generate Ui and Tim objects. Gather
         information to generate Tip objects, which can come from multiple Ni."""
         length_Nq = len(seq_Nq.string)
@@ -4384,45 +4692,43 @@ class TRNASeqDataset(object):
         except AttributeError:
             # Nq is Nc.
             categories_T = ['Tc_nontrna'] * len(seq_Nq.names_T)
-        for name_T, category_T, start_T_in_Nq in zip(seq_Nq.names_T, categories_T, seq_Nq.starts_T_in_N):
+        for name_T, category_T, start_T_in_Nq, stop_T_in_Nq in zip(seq_Nq.names_T,
+                                                                    categories_T,
+                                                                    seq_Nq.starts_T_in_N,
+                                                                    seq_Nq.stops_T_in_N):
             seq_T = getattr(self, 'dict_' + category_T)[name_T]
             string_T = seq_T.string
-            # T has 5' nts overhanging M when T is within `xtra_5prime_Nq` nts of the start of Nq.
-            # These overhanging nts are trimmed in Ti.
-            xtra_5prime_T = xtra_5prime_Nq - start_T_in_Nq if start_T_in_Nq < xtra_5prime_Nq else 0
             type_T = type(seq_T)
-            # Extra 3' nts are handled differently in Tm and Tp.
+            # Nts of T in the trimmed ends of Nq are trimmed in Ti.
             if type_T is TrimmedMappedSequence:
-                # Find the distance from the end of Tm to the end of N.
-                delta_3prime = length_Nq - start_T_in_Nq - len(string_T)
-                # If Tm has 3' nts overhanging M, the stop position of Tm in M lies beyond the
-                # length of M.
-                xtra_3prime_T = xtra_3prime_Nq - delta_3prime if delta_3prime < xtra_3prime_Nq else 0
+                # Tm can lie anywhere in Nq, and its string includes any nts 5' of Nq.
+                xtra_5prime_T = len(string_T) - stop_T_in_Nq + max(start_T_in_Nq, xtra_5prime_Nq)
+                xtra_3prime_T = max(stop_T_in_Nq - (length_Nq - xtra_3prime_Nq), 0)
             else:
+                xtra_5prime_T = xtra_5prime_Nq - start_T_in_Nq if start_T_in_Nq < xtra_5prime_Nq else 0
                 # Tp ends at the same point as Nq, so the number of extra 3' nts is the same in
                 # each.
                 xtra_3prime_T = xtra_3prime_Nq
             string_Ti = string_T[xtra_5prime_T: len(string_T) - xtra_3prime_T]
-
-            # It is required that the same T generate the same Ti in alignments to different M.
-            # Conflicting Ti strings from the same T are recorded and their Ti objects later purged.
-            strings_Ti_from_T_name = dict_Ti_strings_from_T_name[seq_T.name]
-            if len(strings_Ti_from_T_name) == 0:
-                strings_Ti_from_T_name.append(string_Ti)
-            elif len(strings_Ti_from_T_name) == 1:
-                if string_Ti != strings_Ti_from_T_name[0]:
-                    excluded_Ti_strings.append(strings_Ti_from_T_name[0])
-                    excluded_Ti_strings.append(string_Ti)
-                    strings_Ti_from_T_name.append(string_Ti)
-            else:
-                if string_Ti not in strings_Ti_from_T_name:
-                    excluded_Ti_strings.append(string_Ti)
-                    strings_Ti_from_T_name.append(string_Ti)
+            if not string_Ti:
+                # T lies wholly in a trimmed end of Nq.
+                continue
+            from_nonspec_T = len(seq_T.names_N) > 1
 
             start_Ti_in_Ni = 0 if start_T_in_Nq < xtra_5prime_Nq else start_T_in_Nq - xtra_5prime_Nq
-            dict_Ti_start_in_Ni[string_Ti] = start_Ti_in_Ni
+
+            if name_T in dict_Uip_from_Tp or name_T in dict_Tim:
+                # Ui were already made from T in an earlier Nq, so its reads are not added again,
+                # even if T is trimmed differently here. A Tim that is trimmed the same way also
+                # joins the Ni of this Nq.
+                if type_T is TrimmedMappedSequence:
+                    seq_Tim, starts_Tim_in_Nq_Ni = dict_Tim[name_T][1:]
+                    if seq_Tim.string == string_Ti:
+                        starts_Tim_in_Nq_Ni.setdefault(string_Ni, start_Ti_in_Ni)
+                continue
 
             # Make Ui objects.
+            seqs_Uip = []
             for index_U, name_U in enumerate(seq_T.names_U):
                 if type_T == TrimmedMappedSequence:
                     seq_Ui = UniqueIndelSequence(dict_Um[name_U], xtra_3prime_T, xtra_5prime_T)
@@ -4445,15 +4751,16 @@ class TRNASeqDataset(object):
 
                 length_3prime_U = xtra_3prime_T + seq_U.length_3prime_terminus
                 seq_Uip = UniqueIndelSequence(seq_U, length_3prime_U, length_5prime_U)
-                dict_Uip_in_Tip[string_Ti].append(seq_Uip)
+                seqs_Uip.append(seq_Uip)
             else:
                 # This point is reached for Tp.
+                dict_Uip_from_Tp[name_T] = (string_Ti, seqs_Uip, from_nonspec_T)
                 continue
 
-            # This point is reached for Tm. Since this is a mapped sequence, Tim is a mirror of Uim
-            # and the string is not trimmed.
-            seq_Tim = TrimmedIndelSequence(seq_Ui.string, [seq_Ui])
-            dict_Uim_Tim_in_Ni[string_Ni].append((seq_Ui, seq_Tim, start_Ti_in_Ni))
+            # This point is reached for Tm. Each Tim is formed from a single Uim, as each Tm is
+            # formed from a single Um.
+            seq_Tim = TrimmedIndelSequence(string_Ti, [seq_Ui], from_nonspec_T)
+            dict_Tim[name_T] = (seq_Ui, seq_Tim, {string_Ni: start_Ti_in_Ni})
 
 
     def check_normalized_indel_sequence_for_anticodon(self, seq_M, start_Ni_in_M):
@@ -4490,9 +4797,6 @@ class TRNASeqDataset(object):
                     spec_short_5prime_read_count_M += seq_M.spec_read_xtra_5prime_count - spec_long_5prime_read_count
                 else:
                     spec_short_5prime_read_count_M += seq_M.spec_read_xtra_5prime_count
-            if seq_M.nonspec_read_xtra_5prime_count:
-                if seq_M.nonspec_long_5prime_extension_dict:
-                    nonspec_long_5prime_read_count = sum(seq_M.nonspec_long_5prime_extension_dict.values())
             length_M = len(seq_M.consensus_string)
             mean_spec_cov = seq_M.mean_spec_cov
             mean_nonspec_cov = seq_M.mean_nonspec_cov
@@ -4528,7 +4832,7 @@ class TRNASeqDataset(object):
 
         warning(None, "Modified seqs", lc='cyan')
         info("Specific reads", spec_read_count_M)
-        info(f"Specific reads with 1-{MIN_LENGTH_LONG_5PRIME_EXTENSION} extra 5' nts", spec_short_5prime_read_count_M)
+        info(f"Specific reads with 1-{MIN_LENGTH_LONG_5PRIME_EXTENSION - 1} extra 5' nts", spec_short_5prime_read_count_M)
         info(f"Specific reads with ≥{MIN_LENGTH_LONG_5PRIME_EXTENSION} extra 5' nts", spec_long_5prime_read_count_M)
         info("Mean specific coverage", round(mean_spec_cov_M, 2))
         info("Mean nonspecific coverage", round(mean_nonspec_cov_M, 2))
@@ -4547,8 +4851,8 @@ class TRNASeqDataset(object):
             count_Nqf_with_indels = get_meta_value('count_Nqf_with_indels')
             count_Nc_with_indels = get_meta_value('count_Nc_with_indels')
             trnaseq_db.disconnect()
-            info("Normalized tRNA seqs found to have indels", count_Nqf_with_indels)
-            info("Normalized trunc seqs found to have indels", count_Nc_with_indels, nl_after=2)
+            info("Normalized tRNA seqs added in indel search", count_Nqf_with_indels)
+            info("Normalized trunc seqs added in indel search", count_Nc_with_indels, nl_after=2)
 
 
     def report_stats(self):
@@ -4583,12 +4887,18 @@ class TRNASeqDataset(object):
                 spec_reads_Ntrna += seq_Tm.read_count
             else:
                 nonspec_reads_Ntrna += seq_Tm.read_count
-
-        for seq_Ti in self.dict_Ti.values():
-            if len(seq_Ti.names_N) == 1:
-                spec_reads_Ntrna += seq_Ti.read_count
+        # The reads of Ti were counted in the T that Ti are made from, except for reads from Nc found
+        # to have indels. Count each of these once.
+        dict_Ti = self.dict_Ti
+        dict_Uc_nontrna = self.dict_Uc_nontrna
+        for seq_Ui in self.dict_Ui.values():
+            if seq_Ui.name not in dict_Uc_nontrna:
+                continue
+            seq_Ti = dict_Ti[seq_Ui.name_T]
+            if len(seq_Ti.names_N) == 1 and not seq_Ti.from_nonspec_T:
+                spec_reads_Ntrna += seq_Ui.read_count
             else:
-                nonspec_reads_Ntrna += seq_Ti.read_count
+                nonspec_reads_Ntrna += seq_Ui.read_count
         trna_reads = spec_reads_Ntrna + nonspec_reads_Ntrna
 
         # Define Nfu to be Nf not in M.
@@ -4680,12 +4990,18 @@ class TRNASeqDataset(object):
                 )
                 rows.append(row)
 
+        trnaseq_db = dbops.TRNASeqDatabase(self.trnaseq_db_path, quiet=True)
+        # Overwrite the existing table if starting from a checkpoint.
+        if self.load_checkpoint:
+            trnaseq_db.db.drop_table('feature')
+            trnaseq_db.db.create_table('feature',
+                                       tables.trnaseq_feature_table_structure,
+                                       tables.trnaseq_feature_table_types)
         if rows:
-            trnaseq_db = dbops.TRNASeqDatabase(self.trnaseq_db_path, quiet=True)
             trnaseq_db.db._exec_many(
                 f'''INSERT INTO feature VALUES ({','.join('?' * len(tables.trnaseq_feature_table_structure))})''',
                 rows)
-            trnaseq_db.disconnect()
+        trnaseq_db.disconnect()
 
         self.progress.end()
 
@@ -4699,12 +5015,18 @@ class TRNASeqDataset(object):
             for unconserved_tuple in seq_Uf.unconserved_info:
                 rows.append((seq_Uf.name, ) + unconserved_tuple)
 
+        trnaseq_db = dbops.TRNASeqDatabase(self.trnaseq_db_path, quiet=True)
+        # Overwrite the existing table if starting from a checkpoint.
+        if self.load_checkpoint:
+            trnaseq_db.db.drop_table('unconserved')
+            trnaseq_db.db.create_table('unconserved',
+                                       tables.trnaseq_unconserved_table_structure,
+                                       tables.trnaseq_unconserved_table_types)
         if rows:
-            trnaseq_db = dbops.TRNASeqDatabase(self.trnaseq_db_path, quiet=True)
             trnaseq_db.db._exec_many(
                 f'''INSERT INTO unconserved VALUES ({','.join('?' * len(tables.trnaseq_unconserved_table_structure))})''',
                 rows)
-            trnaseq_db.disconnect()
+        trnaseq_db.disconnect()
 
         self.progress.end()
 
@@ -4718,12 +5040,18 @@ class TRNASeqDataset(object):
             for unpaired_tuple in seq_Uf.unpaired_info:
                 rows.append((seq_Uf.name, ) + unpaired_tuple)
 
+        trnaseq_db = dbops.TRNASeqDatabase(self.trnaseq_db_path, quiet=True)
+        # Overwrite the existing table if starting from a checkpoint.
+        if self.load_checkpoint:
+            trnaseq_db.db.drop_table('unpaired')
+            trnaseq_db.db.create_table('unpaired',
+                                       tables.trnaseq_unpaired_table_structure,
+                                       tables.trnaseq_unpaired_table_types)
         if rows:
-            trnaseq_db = dbops.TRNASeqDatabase(self.trnaseq_db_path, quiet=True)
             trnaseq_db.db._exec_many(
                 f'''INSERT INTO unpaired VALUES ({','.join('?' * len(tables.trnaseq_unpaired_table_structure))})''',
                 rows)
-            trnaseq_db.disconnect()
+        trnaseq_db.disconnect()
 
         self.progress.end()
 
@@ -4965,6 +5293,79 @@ class TRNASeqDataset(object):
         self.progress.end()
 
 
+    def write_trimmed_placements_table(self):
+        """Write a table of the T that are in more than one Nu or M. Each of these seqs counts the
+        reads of T. If `anvi-merge-trnaseq` joins some of them in a seed, it uses the table to count
+        the reads only once.
+
+        There is a row for each Nu or M that T is in, with the start and stop of T in that seq. A
+        CIGAR string is added if T has an indel compared to M, or if T extends past the 3' end of M.
+        The start and stop are empty if M does not count the reads of T, which is rare. When an N is
+        added to M with indels, nts at its ends that were not aligned to M are cut off. M does not
+        count T if T is only in these ends.
+
+        Tc_nontrna are not in the table, because the database does not have their strings. They are
+        only in Nc, and a seed only has the reads of Nc that joined M with indels, so it should be
+        rare for a seed to count them more than once."""
+        self.progress.new("Writing tRNA-seq db table of trimmed tRNA seq placements")
+        self.progress.update("...")
+
+        dict_Nf = self.dict_Nf
+        dict_M = self.dict_M
+        # Nq are no longer in the dict of Nf.
+        name_M_of_Nq_dict = {name_Nq: seq_M.name for seq_M in dict_M.values() for name_Nq in seq_M.names_Nq}
+
+        names_holders_dict = {}
+        for name_T, seq_T in chain(self.dict_Tf.items(), self.dict_Tc_trna.items(), self.dict_Tm.items()):
+            names_holders = []
+            for name_N in seq_T.names_N:
+                if name_N in dict_Nf:
+                    names_M = dict_Nf[name_N].names_M
+                    name_holder = names_M[0] if names_M else name_N
+                else:
+                    name_holder = name_M_of_Nq_dict[name_N]
+                if name_holder not in names_holders:
+                    names_holders.append(name_holder)
+            if len(names_holders) > 1:
+                names_holders_dict[name_T] = names_holders
+
+        placement_in_Nu_dict = {}
+        for seq_Nf in dict_Nf.values():
+            if seq_Nf.names_M:
+                continue
+            name_Nu = seq_Nf.name
+            for name_T, start_T_in_Nu, stop_T_in_Nu in zip(seq_Nf.names_T, seq_Nf.starts_T_in_N, seq_Nf.stops_T_in_N):
+                if name_T in names_holders_dict:
+                    placement_in_Nu_dict[(name_T, name_Nu)] = (start_T_in_Nu, stop_T_in_Nu, None)
+
+        rows = []
+        for name_T, names_holders in names_holders_dict.items():
+            for name_holder in names_holders:
+                if name_holder in dict_M:
+                    placement = dict_M[name_holder].T_placement_dict.get(name_T) or (None, None, None)
+                else:
+                    placement = placement_in_Nu_dict[(name_T, name_holder)]
+                rows.append((name_T, name_holder, *placement))
+
+        trnaseq_db = dbops.TRNASeqDatabase(self.trnaseq_db_path, quiet=True)
+        # Overwrite the existing table if starting from a checkpoint.
+        if self.load_checkpoint:
+            trnaseq_db.db.drop_table('trimmed_placements')
+            trnaseq_db.db.create_table('trimmed_placements',
+                                       tables.trnaseq_trimmed_placements_table_structure,
+                                       tables.trnaseq_trimmed_placements_table_types)
+        if rows:
+            trnaseq_db.db._exec_many(
+                f'''INSERT INTO trimmed_placements VALUES ({','.join('?' * len(tables.trnaseq_trimmed_placements_table_structure))})''',
+                rows)
+        # This is False in a database migrated from an earlier version, which has an empty table. It
+        # has to be written last, because `anvi-merge-trnaseq` refuses a database without it.
+        trnaseq_db.db.set_meta_value('trimmed_placements_recorded', True)
+        trnaseq_db.disconnect()
+
+        self.progress.end()
+
+
     def write_nontrna_supplement(self):
         """Write a supplementary file on Un and Uc_nontrna."""
         self.progress.new("Writing file of unique seqs not identified as tRNA")
@@ -5019,6 +5420,327 @@ def profile_worker(input_queue, output_queue, profiler):
         output_queue.put((profiler.profile(seq_string, name=represent_name), read_count))
 
 
+def raise_if_process_failed(processes, task, progress):
+    """Raise an error if one of the processes that share a task has failed.
+
+    The processes run until they are terminated, so a process that has ended has failed. Without
+    this check, the main process would wait forever for the results of the failed process."""
+    exit_codes = [p.exitcode for p in processes if p.exitcode is not None]
+    if not exit_codes:
+        return
+
+    for p in processes:
+        p.terminate()
+        p.join()
+
+    progress.end()
+
+    raise ConfigError(f"One of the processes {task} failed with exit code {exit_codes[0]}. The "
+                      "error message of this process should be shown above. If there is none, the "
+                      "process may have been killed because the computer ran out of memory.")
+
+
+def align_with_indels(query_dict,
+                      target_dict,
+                      max_indel_freq,
+                      left_buffer=0,
+                      right_buffer=0,
+                      max_overhang=0):
+    """Find queries that differ from targets by indels but not by mismatches.
+
+    Whole queries are aligned to the 3' ends of targets. Of all alignments of a query and target,
+    including those with mismatches, only the ones with the fewest differences count, where a
+    difference is a mismatch or an inserted or deleted nt. The pair is reported if one of these
+    alignments has no mismatches, even if others do. If one of the others has no indels, only this
+    one is returned, since substitutions are more common than indels.
+
+    An indel in a repeat can be placed at different positions. Of the alignments without mismatches,
+    the ones with the fewest separate indels are returned, in all their placements. If one of these
+    has an indel within a buffer at either end, the pair is not reported, since the query may just
+    have extra or different nts at the end.
+
+    Parameters
+    ==========
+    query_dict : dict
+        Query strings keyed by name
+
+    target_dict : dict
+        Target strings keyed by name
+
+    max_indel_freq : float
+        Maximum number of inserted and deleted nts relative to the length of the query or the
+        aligned part of the target, whichever is longer. It is rounded to the nearest hundredth.
+        Above 0.5, the search can take too much time and memory.
+
+    left_buffer : int, 0
+        Minimum number of nts between the 5' end of the alignment and an indel
+
+    right_buffer : int, 0
+        Minimum number of nts between the 3' end of the alignment and an indel
+
+    max_overhang : int, 0
+        Maximum number of nts in the target beyond the 3' end of the query
+
+    Returns
+    =======
+    pandas.DataFrame
+        Each row is an alignment. Indels are given by tuples of their lengths and their starts in
+        the aligned parts of the query and target. The start of an insertion is its first nt in the
+        query and the nt before it in the target, and vice versa for a deletion. The last column is
+        the number of differences, which are mismatches if there are no indels.
+    """
+    # Sequences are aligned from the 3' end, so nts are stored in reverse.
+    target_names = list(target_dict)
+    target_lengths = np.array([len(string) for string in target_dict.values()], dtype=int)
+    targets = np.zeros((len(target_lengths), target_lengths.max(initial=0)), dtype=np.uint8)
+    for target, target_string in zip(targets, target_dict.values()):
+        target[: len(target_string)] = np.frombuffer(target_string[::-1].encode(), dtype=np.uint8)
+
+    max_indel_percent = round(100 * max_indel_freq)
+    rows = []
+    for query_name, query_string in query_dict.items():
+        query = np.frombuffer(query_string[::-1].encode(), dtype=np.uint8)
+        indels = get_indels_in_alignments(query,
+                                          targets,
+                                          target_lengths,
+                                          max_indel_percent,
+                                          left_buffer,
+                                          right_buffer,
+                                          max_overhang)
+
+        alignments = groupby(indels, key=itemgetter(0, 1, 2, 3))
+        for (target_index, diff_count, query_start, _), alignment_indels in alignments:
+            insertions = []
+            deletions = []
+            for *_, is_insertion, query_indel_start, target_indel_start, length in alignment_indels:
+                if length == 0:
+                    continue
+                typed_indels = insertions if is_insertion else deletions
+                typed_indels.append((query_indel_start, target_indel_start, length))
+
+            row = [query_name, target_names[target_index], query_start]
+            for typed_indels in (insertions, deletions):
+                row.extend(zip(*typed_indels) if typed_indels else [(), (), ()])
+            row.append(diff_count)
+            rows.append(row)
+
+    return pd.DataFrame(rows, columns=['query_name',
+                                       'target_name',
+                                       'query_start_in_target',
+                                       'query_align_insert_starts',
+                                       'target_align_insert_starts',
+                                       'insert_lengths',
+                                       'query_align_del_starts',
+                                       'target_align_del_starts',
+                                       'del_lengths',
+                                       'diff_count'])
+
+
+@jit(nopython=True)
+def get_indels_in_alignments(query,
+                             targets,
+                             target_lengths,
+                             max_indel_percent,
+                             left_buffer,
+                             right_buffer,
+                             max_overhang):
+    """This helper function for `align_with_indels` compares a query to every target. It returns a
+    tuple for each indel in the alignments, with the index of the target and the number of
+    differences followed by what `place_indels` returns. An alignment without indels has one tuple,
+    with an indel of length 0."""
+    indels = []
+    # The aligned part of the target can be longer than the query by this number of deleted nts.
+    max_diff_count = max_indel_percent * len(query) // (100 - max_indel_percent)
+    reach = np.full((2, max_diff_count + 1, 2 * max_diff_count + max_overhang + 3), -1)
+    for target_index in range(len(target_lengths)):
+        target = targets[target_index, : target_lengths[target_index]]
+        if len(target) < len(query) - max_diff_count:
+            continue
+
+        diff_count = count_differences(query, target, max_overhang, max_diff_count, 0, reach)
+        if diff_count == 0 or diff_count > max_diff_count:
+            continue
+        if count_differences(query, target, max_overhang, diff_count, 1, reach) < diff_count:
+            # Mismatches explain the differences better than indels alone.
+            continue
+
+        placed_indels = place_indels(query,
+                                     target,
+                                     diff_count,
+                                     max_indel_percent,
+                                     left_buffer,
+                                     right_buffer,
+                                     reach[0])
+        if placed_indels:
+            query_start = find_gapless_alignment(query, target, diff_count, max_overhang)
+            if query_start >= 0:
+                indels.append((target_index, diff_count, query_start, 0, False, 0, 0, 0))
+                continue
+        for indel in placed_indels:
+            indels.append((target_index, diff_count) + indel)
+    return indels
+
+
+@jit(nopython=True)
+def find_gapless_alignment(query, target, mismatch_count, max_overhang):
+    """This helper function for `get_indels_in_alignments` returns the start of the query in the
+    target in an alignment with this number of mismatches and no indels, or -1 if there is none."""
+    for overhang in range(min(max_overhang, len(target) - len(query)) + 1):
+        if np.sum(query != target[overhang: overhang + len(query)]) == mismatch_count:
+            return len(target) - overhang - len(query)
+    return -1
+
+
+@jit(nopython=True)
+def count_differences(query, target, max_overhang, max_diff_count, has_mismatches, reach):
+    """This helper function for `get_indels_in_alignments` returns the fewest differences in
+    alignments of the whole query, either without mismatches (`has_mismatches` is 0) or with at
+    least one (1). It returns a higher number than `max_diff_count` if there are more differences.
+
+    Sequences start at the 3' end. Matches are free, so what matters is how far into the query an
+    alignment with a certain number of differences can get, as in the algorithms of Ukkonen and
+    Myers. This number of query nts is stored in `reach`, which has a table of alignments without
+    mismatches and one of those with mismatches, filled in this order. Rows are for the number of
+    differences. Columns are for the number of target nts, including any overhang, minus the number
+    of query nts. The first and last columns stay at -1, which stands for no alignment."""
+    # In this column, the numbers of target and query nts are equal.
+    zero_column = reach.shape[1]
+    for diff_count in range(max_diff_count + 1):
+        is_query_aligned = False
+        for column in range(1, reach.shape[2] - 1):
+            offset = column - zero_column
+            query_count = -1
+            if diff_count == 0:
+                if not has_mismatches and 0 <= offset <= min(max_overhang, len(target)):
+                    query_count = 0
+            else:
+                # Add a difference to alignments with one fewer.
+                prev_reach = reach[has_mismatches, diff_count - 1]
+                if prev_reach[column + 1] >= 0:
+                    # insertion
+                    query_count = prev_reach[column + 1] + 1
+                if prev_reach[column - 1] + offset <= len(target):
+                    # deletion
+                    query_count = max(query_count, prev_reach[column - 1])
+                if has_mismatches:
+                    prev_query_count = max(prev_reach[column], reach[0, diff_count - 1, column])
+                    if prev_query_count >= 0 and prev_query_count + offset < len(target):
+                        query_count = max(query_count, prev_query_count + 1)
+
+            if query_count >= 0:
+                while (query_count < len(query)
+                       and query_count + offset < len(target)
+                       and query[query_count] == target[query_count + offset]):
+                    query_count += 1
+                if query_count == len(query):
+                    is_query_aligned = True
+            reach[has_mismatches, diff_count, column] = query_count
+        if is_query_aligned:
+            return diff_count
+    return max_diff_count + 1
+
+
+class IndelStep(NamedTuple):
+    """A step of `place_indels`, which adds an indel to an alignment. The first step of an alignment
+    has no indel."""
+    query_count: int # query nts on the 3' side of the indel
+    column: int # column of `reach` for that side
+    diffs_left: int # differences on that side
+    length: int # length of the indel, negative for a deletion
+    prev_step: int # index of the previous step, -1 in the first step
+    first_column: int # column of the first step
+
+
+@jit(nopython=True)
+def place_indels(query, target, diff_count, max_indel_percent, left_buffer, right_buffer, reach):
+    """This helper function for `get_indels_in_alignments` places indels in alignments of the query
+    with `diff_count` inserted and deleted nts, using `reach` from `count_differences`.
+
+    Indels are placed from the 5' end. Each round adds an indel to every incomplete alignment, so
+    the first alignments to be completed have the fewest separate indels.
+
+    A tuple is returned for each indel, with the start of the query in the target, a number shared
+    by the indels of an alignment, whether the indel is an insertion, its starts in the aligned
+    parts of the query and target, and its length. Nothing is returned if an indel is within a
+    buffer."""
+    steps = []
+    zero_column = len(reach)
+    for column in range(1, reach.shape[1] - 1):
+        if reach[diff_count, column] == len(query):
+            steps.append(IndelStep(len(query), column, diff_count, 0, -1, column))
+    first_step = 0
+    is_complete = False
+    while first_step < len(steps) and not is_complete:
+        stop_step = len(steps)
+        for prev_step in range(first_step, stop_step):
+            query_count, column, diffs_left, length, _, first_column = steps[prev_step]
+            # Separate indels have a match between them.
+            can_place_indel = length == 0
+            while True:
+                if can_place_indel:
+                    start_column = max(1, column - diffs_left)
+                    stop_column = min(reach.shape[1] - 1, column + diffs_left + 1)
+                    for next_column in range(start_column, stop_column):
+                        length = next_column - column
+                        next_query_count = query_count - max(0, length)
+                        next_diffs_left = diffs_left - abs(length)
+                        # Query nts up to `reach` can be aligned with the differences that are left.
+                        next_reach = reach[next_diffs_left, next_column]
+                        if length == 0 or not 0 <= next_query_count <= next_reach:
+                            continue
+                        # The last column is that of the overhang. The aligned part of the target is
+                        # longest if all of the differences that are left are deletions.
+                        last_column = max(zero_column, next_column - next_diffs_left)
+                        max_length = len(query) + max(0, first_column - last_column)
+                        if 100 * diff_count > max_indel_percent * max_length:
+                            continue
+                        if next_diffs_left == 0:
+                            is_complete = True
+                        steps.append(IndelStep(next_query_count,
+                                               next_column,
+                                               next_diffs_left,
+                                               length,
+                                               prev_step,
+                                               first_column))
+                target_count = query_count + column - zero_column
+                if query_count == 0 or target_count == 0:
+                    break
+                if query[query_count - 1] != target[target_count - 1]:
+                    break
+                query_count -= 1
+                can_place_indel = True
+        first_step = stop_step
+
+    indels = []
+    for last_step in range(first_step, len(steps)):
+        if steps[last_step].diffs_left > 0:
+            # The alignment is incomplete.
+            continue
+        alignment_steps = []
+        step = steps[last_step]
+        while step.prev_step >= 0:
+            alignment_steps.append(step)
+            step = steps[step.prev_step]
+        # Target nts are counted from the 3' end of the target.
+        first_target_count = len(query) + step.column - zero_column
+        for step in alignment_steps[::-1]:
+            is_insertion = step.length > 0
+            length = abs(step.length)
+            query_nts_5prime = len(query) - step.query_count - (length if is_insertion else 0)
+            if query_nts_5prime < left_buffer or step.query_count < right_buffer:
+                # Numba needs an empty list with the right type.
+                return indels[:0]
+            target_count = step.query_count + step.column - zero_column
+            target_nts_5prime = first_target_count - target_count - (0 if is_insertion else length)
+            indels.append((len(target) - first_target_count,
+                           last_step,
+                           is_insertion,
+                           query_nts_5prime - (0 if is_insertion else 1),
+                           target_nts_5prime - (1 if is_insertion else 0),
+                           length))
+    return indels
+
+
 class NormalizedSequenceSummary(object):
     """Relevant data from a normalized sequence stored in a tRNA-seq database is reloaded into this
     object."""
@@ -5027,6 +5749,8 @@ class NormalizedSequenceSummary(object):
         'name',
         'sample_id',
         'string',
+        'db_string',
+        'string_without_his_position_0',
         'anticodon_string',
         'feature_dict',
         'feature_threshold_start',
@@ -5072,6 +5796,8 @@ class ModifiedSequenceSummary(object):
         'name',
         'sample_id',
         'consensus_string',
+        'db_consensus_string',
+        'has_removed_Nb',
         'sub_positions',
         'spec_nt_covs_dict',
         'nonspec_nt_covs_dict',
@@ -5123,21 +5849,12 @@ class SeedSequence(object):
         'sample_spec_abund_dict',
         'sample_nonspec_abund_dict',
         'sample_summed_abund_dict',
-        'sample_spec_rel_abund_dict',
-        'sample_nonspec_rel_abund_dict',
-        'sample_summed_rel_abund_dict',
         'sample_spec_detection_dict',
         'sample_nonspec_detection_dict',
         'sample_summed_detection_dict',
         'sample_mean_Q2Q3_spec_cov_dict',
         'sample_mean_Q2Q3_nonspec_cov_dict',
         'sample_mean_Q2Q3_summed_cov_dict',
-        'sample_normalized_mean_Q2Q3_spec_cov_dict',
-        'sample_normalized_mean_Q2Q3_nonspec_cov_dict',
-        'sample_normalized_mean_Q2Q3_summed_cov_dict',
-        'sample_spec_max_normalized_ratio_dict',
-        'sample_nonspec_max_normalized_ratio_dict',
-        'sample_summed_max_normalized_ratio_dict',
         'gc_fraction',
         'sample_sub_positions_dict',
         'total_sub_positions',
@@ -5200,6 +5917,10 @@ class DatabaseMerger(object):
         'deletion_nonspecific_coverages',
         'consensus_sequence'
     ]
+
+    # The longest N of a seed are only removed when the shorter N contradicting their 5' end have at
+    # least this many times the coverage of the N supporting it.
+    CONTRADICTION_COVERAGE_RATIO = 1.0
 
     def __init__(self, args=None, run=terminal.Run(), progress=terminal.Progress()):
         self.run = run
@@ -5273,7 +5994,6 @@ class DatabaseMerger(object):
         self.sample_overall_mean_spec_cov_dict = None
         self.sample_mean_nonspec_cov_dict = None
         self.sample_mean_summed_cov_dict = None
-        self.sample_normalization_multiplier_dict = None
 
         self.overall_mean_spec_cov = None
         self.overall_mean_nonspec_cov = None
@@ -5302,11 +6022,7 @@ class DatabaseMerger(object):
         self.set_sample_mean_coverages()
         self.set_sample_coverage_standard_deviations()
         self.set_sample_abundances()
-        self.set_sample_normalization_multipliers()
-        self.set_sample_normalized_mean_Q2Q3_coverages()
         self.set_sample_detections()
-        self.set_sample_relative_abundances()
-        self.set_sample_max_normalized_ratios()
         self.set_variable_nucleotides_table_entries()
         self.set_indels_table_entries()
         self.generate_profile_database('specific')
@@ -5339,6 +6055,7 @@ class DatabaseMerger(object):
         self.num_trnaseq_dbs = len(self.trnaseq_db_sample_ids)
 
         self.check_trnaseq_db_versions()
+        self.check_trnaseq_dbs_are_complete()
 
         self.out_dir = filesnpaths.check_output_directory(self.out_dir, ok_if_exists=self.overwrite_out_dest)
         self.out_dir = os.path.abspath(self.out_dir)
@@ -5398,6 +6115,28 @@ class DatabaseMerger(object):
             else:
                 raise ConfigError("Not all input tRNA-seq dbs have the same version number. "
                                   f"Here is the version number of each db:\n{trnaseq_db_version_report}")
+
+
+    def check_trnaseq_dbs_are_complete(self):
+        """Check that `anvi-trnaseq` finished the input tRNA-seq databases."""
+        incomplete_db_paths = []
+        for trnaseq_db_path, trnaseq_db_info_dict in self.trnaseq_dbs_info_dict.items():
+            trnaseq_db = dbops.TRNASeqDatabase(trnaseq_db_path)
+            row_count_M = trnaseq_db.db.get_row_counts_from_table('modified')
+            trnaseq_db.disconnect()
+
+            # `anvi-trnaseq` writes `trimmed_placements_recorded` last. A database migrated from an
+            # earlier version always has it, so also check the table of M, the last in that version.
+            if ('trimmed_placements_recorded' not in trnaseq_db_info_dict
+                or 'count_M' not in trnaseq_db_info_dict
+                or row_count_M < int(trnaseq_db_info_dict['count_M'])):
+                incomplete_db_paths.append(trnaseq_db_path)
+
+        if incomplete_db_paths:
+            raise ConfigError("These tRNA-seq databases are incomplete: "
+                              f"{', '.join(incomplete_db_paths)}. `anvi-trnaseq` is either still "
+                              "working on them, or it was stopped before it finished. If it was "
+                              "stopped, please run it again on these samples.")
 
 
     def set_treatment_preference(self):
@@ -5469,6 +6208,8 @@ class DatabaseMerger(object):
         empty = queue.Empty
         db_completion_dict = {}
         while poison_pill_count < len(trnaseq_db_paths) * 2:
+            raise_if_process_failed(processes, "loading the tRNA-seq databases", self.progress)
+
             # For each input db, one poison pill is put at the end of the Nu queue and another at
             # the end of the M queue.
             try:
@@ -5553,7 +6294,8 @@ class DatabaseMerger(object):
         FEATURE_INDEX_COLS_OF_INTEREST = self.FEATURE_INDEX_COLS_OF_INTEREST
         threshold_feature = self.feature_threshold + '_start'
         # The starts of both strands of the stem are recorded, so pick the start of the 5' strand.
-        is_threshold_feature_stem = True if 'stem' in threshold_feature else False
+        # Single strands, such as `fiveprime_acceptor_stem_sequence`, have one numerical start.
+        is_threshold_feature_stem = self.feature_threshold.endswith('_stem')
         for info_N in df_N.itertuples():
             if info_N.id_info == 'indel_aligned':
                 # Ignore Ni. The coverage of indels themselves is recorded in the parent M, but the
@@ -5568,7 +6310,7 @@ class DatabaseMerger(object):
             # There is a trailing comma in the coverage strings.
             summary_N.spec_covs = np.fromiter(map(int, info_N.specific_coverages.split(',')[: -1]), int)
             summary_N.nonspec_covs = np.fromiter(map(int, info_N.nonspecific_coverages.split(',')[: -1]), int)
-            summary_N.string = info_N.sequence
+            summary_N.string = summary_N.db_string = info_N.sequence
             summary_N.anticodon_string = info_N.anticodon_sequence if info_N.anticodon_sequence else ''
             length_N = len(summary_N.string)
             summary_N.spec_nt_covs_dict = spec_nt_covs_dict = {nt: np.zeros(length_N, dtype=int) for nt in UNAMBIG_NTS}
@@ -5600,11 +6342,20 @@ class DatabaseMerger(object):
                         # N/A in string columns where the feature is a stem load as `None`.
                         feature_dict[feature_index_col] = -1000
 
+            # N that differ only by the 5'-G of tRNA-His join one seed through this string.
+            if feature_dict['trna_his_position_0_start'] == 0:
+                summary_N.string_without_his_position_0 = summary_N.string[1: ]
+            else:
+                summary_N.string_without_his_position_0 = summary_N.string
+
             db_value = getattr(info_N, threshold_feature)
+            # Unlike feature indices, the threshold start is not shifted when N joins a longer seed,
+            # as it only records whether the profile of N reaches the threshold feature.
             if is_threshold_feature_stem:
                 summary_N.feature_threshold_start = int(db_value.split(',')[0]) - length_5prime if isinstance(db_value, str) else -1000
             else:
-                summary_N.feature_threshold_start = -1000 if np.isnan(db_value) else db_value - length_5prime
+                # A column without any value loads as None rather than NaN.
+                summary_N.feature_threshold_start = -1000 if pd.isna(db_value) else int(db_value) - length_5prime
 
             dict_N_summary[summary_N.name] = summary_N
 
@@ -5617,7 +6368,8 @@ class DatabaseMerger(object):
             summary_M.sample_id = sample_id
             # There is a trailing comma in the substitution and indel coverage and position strings.
             summary_M.sub_positions = np.fromiter(map(int, info_M.substitution_positions.split(',')[: -1]), int)
-            summary_M.consensus_string = consensus_string = info_M.consensus_sequence
+            summary_M.consensus_string = summary_M.db_consensus_string = consensus_string = info_M.consensus_sequence
+            summary_M.has_removed_Nb = False
 
             # Make nt variability arrays covering every position in the seq. Start with arrays of
             # overall specific/nonspecific coverage with nonzero values for the nts found in the
@@ -5711,7 +6463,6 @@ class DatabaseMerger(object):
                     # convenience, replace it with np.nan.
                     new_feature_dict[feature] = np.nan
         summary_N.feature_dict = new_feature_dict
-        summary_N.feature_threshold_start + elongation_length
 
 
     def form_seeds(self):
@@ -5724,6 +6475,10 @@ class DatabaseMerger(object):
         shared identically (not as a subsequence) between samples, then N from the samples and any M
         that N are part of are combined into a single seed. The seed sequence is that of the longest
         N and need not be found in every sample.
+
+        N that differ only by the 5'-G of tRNA-His count as identical, so one seed holds the forms
+        of the tRNA with and without the G, and the G starts the seed. Whether the seed keeps the G
+        is left to the coverage of the two forms in remove_contradicted_fiveprime_ends.
 
         It is a heuristic to exactly match N, rather than to check whether one N is a 3' subsequence
         of the other, or to instead compare underlying trimmed sequences making up N. This heuristic
@@ -5746,8 +6501,9 @@ class DatabaseMerger(object):
                 # Process Nu.
                 string_Nu = summary_Nu.string
                 try:
-                    # Nu has already been found in another dataset.
-                    seed = string_N_seed_dict[string_Nu]
+                    # Nu, or Nu with or without the 5'-G of tRNA-His, has already been found in
+                    # another dataset.
+                    seed = string_N_seed_dict[summary_Nu.string_without_his_position_0]
                 except KeyError:
                     # Create a new seed based on Nu.
                     seed = SeedSequence()
@@ -5756,16 +6512,26 @@ class DatabaseMerger(object):
                     seed.meets_feature_threshold = True if summary_Nu.feature_threshold_start >= 0 else False
                     seed.summaries_Nu = [summary_Nu]
                     seed.summaries_M = []
-                    string_N_seed_dict[string_Nu] = seed
+                    string_N_seed_dict[summary_Nu.string_without_his_position_0] = seed
                     continue
 
                 if len(string_Nu) < len(seed.string):
                     # Nu is shorter than the existing seed. This implies that the seed was formed
-                    # from a longer M in another dataset. Extend Nu coverage arrays the needed
-                    # amount at the 5' end. (Note: It is impossible here for Nu to be longer than
-                    # the seed.)
+                    # from a longer M in another dataset, or from N with the 5'-G of tRNA-His that
+                    # Nu lacks. Extend Nu coverage arrays the needed amount at the 5' end.
                     elongation_5prime = np.zeros(len(seed.string) - len(string_Nu), int)
                     self.elongate_normalized_sequence_fiveprime(summary_Nu, elongation_5prime)
+                elif len(string_Nu) > len(seed.string):
+                    # Nu has the 5'-G of tRNA-His that the seed lacks, so the seed takes the
+                    # sequence of Nu, as it would that of a longer M.
+                    elongation_5prime = np.zeros(len(string_Nu) - len(seed.string), int)
+                    for other_summary_Nu in seed.summaries_Nu:
+                        self.elongate_normalized_sequence_fiveprime(other_summary_Nu, elongation_5prime)
+                    for summary_M in seed.summaries_M:
+                        self.elongate_modified_sequence_fiveprime(summary_M, elongation_5prime)
+                    seed.name = summary_Nu.name + '_' + sample_id
+                    seed.string = string_Nu
+                    seed.meets_feature_threshold = True if summary_Nu.feature_threshold_start >= 0 else False
                 seed.summaries_Nu.append(summary_Nu)
 
             for summary_M in summaries_M:
@@ -5775,7 +6541,7 @@ class DatabaseMerger(object):
                 for summary_Nb in summary_M.summaries_Nb:
                     try:
                         # Nb is represented in another dataset.
-                        seed = string_N_seed_dict[summary_Nb.string]
+                        seed = string_N_seed_dict[summary_Nb.string_without_his_position_0]
                     except KeyError:
                         continue
                     seed_dict[seed.name] = seed
@@ -5795,7 +6561,7 @@ class DatabaseMerger(object):
                     else:
                         seed.meets_feature_threshold = False
                     for summary_Nb in summary_M.summaries_Nb:
-                        string_N_seed_dict[summary_Nb.string] = seed
+                        string_N_seed_dict[summary_Nb.string_without_his_position_0] = seed
                     continue
 
                 if len(seed_dict) == 1:
@@ -5824,7 +6590,7 @@ class DatabaseMerger(object):
                             seed.meets_feature_threshold = False
                     seed.summaries_M.append(summary_M)
                     for summary_Nb in summary_M.summaries_Nb:
-                        string_N_seed_dict[summary_Nb.string] = seed
+                        string_N_seed_dict[summary_Nb.string_without_his_position_0] = seed
                     continue
 
                 # To reach this point, M must map to >1 seed.
@@ -5907,10 +6673,10 @@ class DatabaseMerger(object):
                 new_seed.summaries_M.append(summary_M)
 
                 for summary_Nu in new_seed.summaries_Nu:
-                    string_N_seed_dict[summary_Nu.string] = new_seed
+                    string_N_seed_dict[summary_Nu.string_without_his_position_0] = new_seed
                 for summary_M in new_seed.summaries_M:
                     for summary_Nb in summary_M.summaries_Nb:
-                        string_N_seed_dict[summary_Nb.string] = new_seed
+                        string_N_seed_dict[summary_Nb.string_without_his_position_0] = new_seed
 
         self.progress.update_pid(pid)
         self.progress.update("...")
@@ -5922,11 +6688,6 @@ class DatabaseMerger(object):
 
         self.progress.update_pid(pid)
         self.progress.update("Checking feature profiles")
-        # Reads with extra 5' nts beyond the acceptor stem sometimes generate false positive tRNA
-        # feature profiles. These erroneous profiles shoehorn the 5' extra nts into the profile
-        # through nt accommodation in variable-length sections of the profile, such as the D loop.
-        # Make sure there are no N shorter than the seed sequence that have a full-length profile.
-
         # The algorithm requires seq summaries sorted in descending order of seq length.
         for seed in seeds:
             seed.summaries_Nu = sorted([summary_Nu for summary_Nu in seed.summaries_Nu],
@@ -5937,170 +6698,11 @@ class DatabaseMerger(object):
                 summary_M.summaries_Nb = sorted([summary_Nb for summary_Nb in summary_M.summaries_Nb],
                                                 key=lambda summary_Nb: -len(summary_Nb.string))
 
-        names_seeds_with_conflict = set()
-        seed_indices_below_feature_threshold = []
-        for seed_index, seed in enumerate(seeds):
-            while True:
-                # Remove the longest N (Nu or Nb) with inconsistent full-length profiles until only
-                # N with consistent full-length profiles remain. Exit the while loop at that point.
-                seed_length = len(seed.string)
-                longest_Nu_indices = []
-                longest_Nb_indices = []
-                # Get the feature profile of the first N with the same seq as the seed plus a
-                # full-length profile.
-                seed_features = None
-                # The following variable is used for a specific circumstance. Nu are searched before
-                # M. An Nu the same length as the seed with a full-length profile may not be found
-                # while a shorter Nu with a full-length profile is found, apparently a conflict.
-                # However, an M the same length as the seed with a full-length profile and a
-                # tRNA-His 5'-G can subsequently explain the full-length profile of the shorter Nu.
-                check_His_G = False
-                # Search for a conflict between the full-length profile of a shorter seq and the
-                # seed profile.
-                found_conflict = False
-
-                for index_Nu, summary_Nu in enumerate(seed.summaries_Nu):
-                    if len(summary_Nu.string) == seed_length:
-                        longest_Nu_indices.append(index_Nu)
-                        if seed_features:
-                            # Only record the first qualifying profile.
-                            pass
-                        elif summary_Nu.feature_dict['fiveprime_acceptor_stem_sequence_start'] >= -10:
-                            # Extrapolated acceptor stems, e.g., with starts of -1, can be
-                            # discredited.
-                            seed_features = tuple(summary_Nu.feature_dict.values())
-                        else:
-                            # The seed does not have a full-length profile, so stop looking.
-                            break
-                    elif summary_Nu.feature_dict['fiveprime_acceptor_stem_sequence_start'] >= 0:
-                        # A shorter N than the seed was assigned a full-length profile. This
-                        # indicates a conflict (with one exception involving tRNA-His 5'-G), and the
-                        # longest N will be removed from the seed.
-                        if seed_features:
-                            if seed_features[0] == 0:
-                                if (summary_Nu.feature_dict['fiveprime_acceptor_stem_sequence_start'] == 1
-                                    and ANTICODON_AA_DICT[summary_Nu.anticodon_string] == 'His'):
-                                    # The longest N was also assigned a full-length profile and only
-                                    # differs from the shorter profile by a 5'-G at the end of
-                                    # tRNA-His, so a conflict was not found.
-                                    break
-                        if (not seed_features
-                            and summary_Nu.feature_dict['fiveprime_acceptor_stem_sequence_start'] == 1
-                            and ANTICODON_AA_DICT[summary_Nu.anticodon_string] == 'His'):
-                            check_His_G = True
-                        found_conflict = True
-                        break
-
-                for index_M, summary_M in enumerate(seed.summaries_M):
-                    if len(summary_M.consensus_string) == seed_length:
-                        for index_Nb, summary_Nb in enumerate(summary_M.summaries_Nb):
-                            # Each M consists of Nb which may be of varying lengths.
-                            if len(summary_Nb.string) == seed_length:
-                                longest_Nb_indices.append((index_M, index_Nb))
-                                if seed_features:
-                                    pass
-                                if summary_Nb.feature_dict['fiveprime_acceptor_stem_sequence_start'] >= -10:
-                                    seed_features = tuple(summary_Nb.feature_dict.values())
-                                    if check_His_G:
-                                        if seed_features[0] == 0:
-                                            found_conflict = False
-                                else:
-                                    # The seed does not have a full-length profile, so stop
-                                    # searching M.
-                                    break
-                        else:
-                            continue
-                        # To reach this point, it was found that the seed does not have a
-                        # full-length profile, so stop searching.
-                        break
-                    else:
-                        for summary_Nb in summary_M.summaries_Nb:
-                            if summary_Nb.feature_dict['fiveprime_acceptor_stem_sequence_start'] >= 0:
-                                if seed_features:
-                                    if seed_features[0] == 0:
-                                        if (summary_Nb.feature_dict['fiveprime_acceptor_stem_sequence_start'] == 1
-                                            and ANTICODON_AA_DICT[summary_Nb.anticodon_string] == 'His'):
-                                            break
-                                found_conflict = True
-                                break
-
-                if not found_conflict:
-                    try:
-                        max_length_Nu = len(seed.summaries_Nu[0].string)
-                    except IndexError:
-                        max_length_Nu = 0
-                    try:
-                        max_length_M = len(seed.summaries_M[0].consensus_string)
-                    except IndexError:
-                        max_length_M = 0
-                    if not max_length_Nu:
-                        selected_summary = seed.summaries_M[0].summaries_Nb[0]
-                    elif not max_length_M:
-                        selected_summary = seed.summaries_Nu[0]
-                    else:
-                        if max_length_Nu >= max_length_M:
-                            selected_summary = seed.summaries_Nu[0]
-                        else:
-                            selected_summary = seed.summaries_M[0].summaries_Nb[0]
-                    seed.feature_dict = selected_summary.feature_dict
-
-                    if selected_summary.feature_threshold_start < 0:
-                        seed.meets_feature_threshold = False
-                        seed_indices_below_feature_threshold.append(seed_index)
-                    break
-                names_seeds_with_conflict.add(seed.name)
-
-                # Remove the longest Nu from the seed.
-                for longest_Nu_index in longest_Nu_indices[::-1]:
-                    seed.summaries_Nu.pop(longest_Nu_index)
-
-                altered_M_indices = set()
-                for longest_Nb_index in longest_Nb_indices[::-1]:
-                    seed.summaries_M[longest_Nb_index[0]].summaries_Nb.pop(longest_Nb_index[1])
-                altered_M_indices = set([longest_Nb_index[0] for longest_Nb_index in longest_Nb_indices])
-
-                # If all Nb are removed from an M, then remove M from the seed.
-                altered_M_summaries = []
-                if longest_Nb_indices:
-                    empty_M_indices = []
-                    for index_M, summary_M in enumerate(seed.summaries_M):
-                        if not summary_M.summaries_Nb:
-                            empty_M_indices.append(index_M)
-                        elif index_M in altered_M_indices:
-                            altered_M_summaries.append(summary_M)
-                    for empty_M_index in empty_M_indices[::-1]:
-                        seed.summaries_M.pop(empty_M_index)
-
-                # Find the new length of the seed.
-                max_length_Nu = 0
-                if seed.summaries_Nu:
-                    max_length_Nu = len(seed.summaries_Nu[0].string)
-                max_length_M = 0
-                for summary_M in seed.summaries_M:
-                    length_M = len(summary_M.summaries_Nb[0].string)
-                    if length_M > max_length_M:
-                        max_length_M = length_M
-                new_seed_length = max(max_length_Nu, max_length_M)
-                seed_length_diff = seed_length - new_seed_length
-
-                # Adjust the following attributes of Nu, M, and Nb summary objects that depend upon
-                # seed length: coverage array lengths, feature indices, threshold feature start,
-                # indel information (some indels may now be removed from M).
-                for summary_Nu in seed.summaries_Nu:
-                    self.shorten_normalized_sequence_fiveprime(summary_Nu, seed_length_diff)
-
-                for summary_M in seed.summaries_M:
-                    self.shorten_modified_sequence_fiveprime(summary_M, seed_length_diff)
-
-                if max_length_Nu >= max_length_M:
-                    seed.string = seed.summaries_Nu[0].string
-                    selected_summary = seed.summaries_Nu[0]
-                else:
-                    seed.string = seed.summaries_M[0].consensus_string
-                    selected_summary = seed.summaries_M[0].summaries_Nb[0]
-                seed.feature_dict = selected_summary.feature_dict
-        for seed_index in seed_indices_below_feature_threshold[::-1]:
-            seeds.pop(seed_index)
+        names_trimmed_seeds = set()
+        for seed in seeds:
+            if self.remove_contradicted_fiveprime_ends(seed):
+                names_trimmed_seeds.add(seed.name)
+        seeds = [seed for seed in seeds if seed.meets_feature_threshold]
 
 
         self.progress.update_pid(pid)
@@ -6124,6 +6726,16 @@ class DatabaseMerger(object):
 
             seed.anticodon_string = sorted(anticodon_cov_dict.items(), key=lambda anticodon_item: -anticodon_item[1])[0][0]
         seeds = [seed for seed in seeds if seed.anticodon_string]
+        if not seeds:
+            self.progress.end()
+            raise ConfigError("No tRNA seeds could be formed: none of the candidate seeds has an "
+                              f"anticodon and reaches '{self.feature_threshold}', the feature set "
+                              "by `--feature-threshold`.")
+
+
+        self.progress.update_pid(pid)
+        self.progress.update("Counting reads shared by seqs of a seed once")
+        unplaced_sample_ids, removed_read_count, specific_read_count = self.count_shared_reads_once(seeds)
 
 
         self.progress.update_pid(pid)
@@ -6189,9 +6801,6 @@ class DatabaseMerger(object):
                     total_nt_cov_dict[nt] += summary_M.spec_nt_covs_dict[nt]
 
             seed.string = ''.join([INT_NT_DICT[i + 1] for i in np.argmax(np.array([total_nt_cov_dict[nt] for nt in UNAMBIG_NTS]), axis=0)])
-
-            # Set GC fraction of the seed.
-            seed.gc_fraction = sum([1 for nt in seed.string if nt == 'C' or nt == 'G']) / len(seed.string)
         self.seeds = seeds
         self.total_seed_length = sum([len(seed.string) for seed in seeds])
 
@@ -6199,12 +6808,308 @@ class DatabaseMerger(object):
         self.progress.update_pid(pid)
         self.progress.update("Setting mod-induced substitutions")
         self.set_substitutions()
+        # Set GC fractions after `set_substitutions`, which can change seed strings.
+        for seed in seeds:
+            seed.gc_fraction = sum([1 for nt in seed.string if nt == 'C' or nt == 'G']) / len(seed.string)
         self.progress.update_pid(pid)
         self.progress.update("Setting mod-induced indels")
         self.set_sample_indels()
 
         self.progress.end()
-        self.run.info("Candidate seeds with feature conflicts", len(names_seeds_with_conflict), nl_before=1, nl_after=1)
+        self.run.info("Candidate seeds trimmed for feature conflicts", len(names_trimmed_seeds), nl_before=1)
+        self.run.info("Repeated counts of reads removed from seeds", removed_read_count)
+        self.run.info("Shared reads made specific to a seed", specific_read_count, nl_after=1)
+        if unplaced_sample_ids:
+            self.run.warning("The tRNA-seq dbs of the following samples were migrated from an earlier version, "
+                             "so they lack the record of which seqs share reads. A seed containing more than one seq "
+                             "from one of these samples counts shared reads once per seq as nonspecific coverage, "
+                             "even if no other seed holds them. "
+                             "Rerun `anvi-trnaseq` on these samples to count each read once: "
+                             f"{', '.join(unplaced_sample_ids)}")
+
+
+    def remove_contradicted_fiveprime_ends(self, seed):
+        """Remove the longest normalized sequences (N) of a seed, or trim the 5'-G of tRNA-His from
+        them, while shorter N with enough coverage contradict their 5' end, then set the feature
+        profile of the seed and whether it meets the feature threshold. Nu, M, and the Nb of each M
+        must be sorted in descending order of length.
+
+        Reads with extra 5' nts beyond the acceptor stem sometimes generate false positive tRNA
+        feature profiles. These erroneous profiles shoehorn the 5' extra nts into the profile
+        through nt accommodation in variable-length sections of the profile, such as the D loop. A
+        shorter N with a correct profile then places the 5' end of the tRNA, nt 1 or the 5'-G of
+        tRNA-His, after the first nt of the seed, as N are aligned at their 3' ends.
+
+        Shorter N can be artifacts too. A modification-induced deletion, for example, can make a
+        read's profile place the 5' end of the tRNA too far 3'. Coverage therefore settles the
+        conflict. N are aligned at their 3' ends, so the profile of each shorter N implies where in
+        the seed the tRNA starts. If that start is the first nt of the seed, the shorter N agrees
+        with the longest N. This includes reads missing nt 1, whose profiles still infer where nt 1
+        would be. If that start falls further into the seed, the shorter N implies that the longest
+        N carry extra 5' nts, and it contradicts them. The longest N are removed only if the
+        coverage of the contradicting N is at least CONTRADICTION_COVERAGE_RATIO times that of the
+        longest N and the agreeing N together.
+
+        N lacking only the 5'-G of tRNA-His contradict longest N with it like any other shorter N:
+        the tRNA-His of some lineages lack the 5'-G, and reads of other tRNAs with an extra 5' G and
+        a misread anticodon, as in tRNA-Gln, can be profiled as tRNA-His. Longest N with the 5'-G
+        are not removed when contradicted, but trimmed of the G, which keeps their reads in the seed
+        with the G as an extra 5' nt.
+
+        Returns
+        =======
+        bool
+            True if N were removed from the seed or trimmed.
+        """
+        removed_N = False
+        while True:
+            seed_length = len(seed.string)
+            summaries_N = seed.summaries_Nu + [summary_Nb for summary_M in seed.summaries_M
+                                               for summary_Nb in summary_M.summaries_Nb]
+            longest_summaries_N = [summary_N for summary_N in summaries_N
+                                   if len(summary_N.string) == seed_length]
+
+            supporting_cov = sum([summary_N.mean_spec_cov for summary_N in longest_summaries_N])
+            contradicting_cov = 0
+            for summary_N in summaries_N:
+                if len(summary_N.string) == seed_length:
+                    continue
+                feature_dict = summary_N.feature_dict
+                # Missing features have impossibly negative indices.
+                fiveprime_start = feature_dict['trna_his_position_0_start']
+                if fiveprime_start < 0:
+                    fiveprime_start = feature_dict['fiveprime_acceptor_stem_sequence_start']
+                if fiveprime_start == 0:
+                    supporting_cov += summary_N.mean_spec_cov
+                elif fiveprime_start > 0:
+                    contradicting_cov += summary_N.mean_spec_cov
+
+            required_cov = self.CONTRADICTION_COVERAGE_RATIO * supporting_cov
+            if not contradicting_cov or contradicting_cov < required_cov:
+                break
+
+            removed_N = True
+            # N with the 5'-G of tRNA-His stay in the seed with strings lacking it, and the cut
+            # below removes the G from their coverage.
+            trimmed_summaries_N = [summary_N for summary_N in longest_summaries_N
+                                   if summary_N.feature_dict['trna_his_position_0_start'] == 0]
+            for summary_N in trimmed_summaries_N:
+                summary_N.string = summary_N.string[1: ]
+            seed.summaries_Nu = [summary_Nu for summary_Nu in seed.summaries_Nu
+                                 if len(summary_Nu.string) < seed_length]
+            for summary_M in seed.summaries_M:
+                summaries_Nb = []
+                for summary_Nb in summary_M.summaries_Nb:
+                    if len(summary_Nb.string) < seed_length:
+                        summaries_Nb.append(summary_Nb)
+                        continue
+                    # The coverage of M also includes that of Ni, which are not tracked, so remove
+                    # the coverage of the Nb rather than summing that of the remaining Nb. M counts
+                    # each read once, and nonspecific reads of the Nb can be in the remaining
+                    # members, so only specific coverage is removed.
+                    for nt in UNAMBIG_NTS:
+                        summary_M.spec_nt_covs_dict[nt] -= summary_Nb.spec_nt_covs_dict[nt]
+                    summary_M.has_removed_Nb = True
+                summary_M.summaries_Nb = summaries_Nb
+            seed.summaries_M = [summary_M for summary_M in seed.summaries_M
+                                if summary_M.summaries_Nb]
+
+            # Adjust the attributes of Nu, M, and Nb summary objects that depend upon seed length:
+            # coverage array lengths, feature indices, indel information (some indels may now be
+            # removed from M).
+            max_length_Nu = len(seed.summaries_Nu[0].string) if seed.summaries_Nu else 0
+            max_length_M = max([len(summary_M.summaries_Nb[0].string)
+                                for summary_M in seed.summaries_M], default=0)
+            new_seed_length = max(max_length_Nu, max_length_M)
+            cut_length = seed_length - new_seed_length
+            for summary_Nu in seed.summaries_Nu:
+                self.shorten_normalized_sequence_fiveprime(summary_Nu, cut_length)
+            for summary_M in seed.summaries_M:
+                self.shorten_modified_sequence_fiveprime(summary_M, cut_length)
+            for summary_N in trimmed_summaries_N:
+                # The G is now an extra 5' nt of the reads, outside the profile and mean coverage.
+                summary_N.feature_dict['trna_his_position_0_start'] = -1000
+                summary_N.feature_dict['trna_his_position_0_stop'] = -1000
+                summary_N.mean_spec_cov = summary_N.spec_covs.mean()
+
+            if max_length_Nu == new_seed_length:
+                seed.string = seed.summaries_Nu[0].string
+            else:
+                # Consensus sequences of M now span the seed even where their Nb do not, so take one
+                # from an M with an Nb spanning the seed.
+                for summary_M in seed.summaries_M:
+                    if len(summary_M.summaries_Nb[0].string) == new_seed_length:
+                        seed.string = summary_M.consensus_string
+                        break
+
+        # The seed takes the profile of its first longest N, Nu before Nb.
+        first_longest_summary_N = longest_summaries_N[0]
+        seed.feature_dict = first_longest_summary_N.feature_dict
+        if first_longest_summary_N.feature_threshold_start < 0:
+            seed.meets_feature_threshold = False
+
+        return removed_N
+
+
+    def count_shared_reads_once(self, seeds):
+        """Count the reads of each trimmed seq (T) only once in a seed.
+
+        A seed can have several Nu and M from the same sample. If they share a T, each of them
+        counts its reads as nonspecific coverage, so the seed has the reads more than once. The
+        `trimmed_placements` table of the tRNA-seq database lists the Nu and M that T is in and
+        where they count it. The reads are kept in the first M of the seed that counts them, or in
+        the first Nu if no M does, and are removed from the other seqs.
+
+        The reads that are kept become specific to the seed if every Nu and M that T is in belongs
+        to the seed. They stay nonspecific if one of these seqs is in another seed or in none, as
+        when its seed was dropped for lacking an anticodon. They also stay nonspecific if the 5'
+        check removed Nb from an M that T is in, because T may also be in one of those Nb.
+
+        Returns
+        =======
+        list
+            Samples with tRNA-seq databases that were migrated from an earlier version and so do not
+            record which seqs share T. Their reads are counted as before.
+
+        int
+            Number of reads removed from the nonspecific coverage of seqs, counted once per seq.
+
+        int
+            Number of reads moved from nonspecific to specific coverage.
+        """
+        # Find the seed containing each Nu and M of a sample, and the order of the seq in the seed.
+        sample_seq_seed_dict = {sample_id: {} for sample_id in self.trnaseq_db_sample_ids}
+        sample_ids_with_shared_seeds = set()
+        for seed in seeds:
+            sample_seq_count_dict = defaultdict(int)
+            for seq_order, summary in enumerate(seed.summaries_M + seed.summaries_Nu):
+                sample_seq_seed_dict[summary.sample_id][summary.name] = (seed, seq_order, summary)
+                sample_seq_count_dict[summary.sample_id] += 1
+            for sample_id, seq_count in sample_seq_count_dict.items():
+                if seq_count > 1:
+                    sample_ids_with_shared_seeds.add(sample_id)
+
+        unplaced_sample_ids = []
+        removed_read_count = 0
+        specific_read_count = 0
+        for trnaseq_db_path, sample_id in zip(self.trnaseq_db_paths, self.trnaseq_db_sample_ids):
+            if not int(self.trnaseq_dbs_info_dict[trnaseq_db_path]['trimmed_placements_recorded']):
+                unplaced_sample_ids.append(sample_id)
+                continue
+            if sample_id not in sample_ids_with_shared_seeds:
+                continue
+
+            trnaseq_db = dbops.TRNASeqDatabase(trnaseq_db_path)
+            placements_dict = defaultdict(list)
+            for name_T, *placement in trnaseq_db.db.get_table_as_list_of_tuples('trimmed_placements'):
+                placements_dict[name_T].append(placement)
+            T_info_dict = {name_T: (read_count, string_T) for name_T, read_count, string_T in
+                           trnaseq_db.db.get_some_columns_from_table(
+                               'trimmed', 'name, read_count, sequence',
+                               where_clause="id_info != 'indel_aligned' AND name IN (SELECT trimmed_name FROM trimmed_placements)")}
+            trnaseq_db.disconnect()
+
+            seq_seed_dict = sample_seq_seed_dict[sample_id]
+            for name_T, placements in placements_dict.items():
+                seed_placements_dict = defaultdict(list)
+                for name_seq, start, stop, cigar in placements:
+                    try:
+                        seed, seq_order, summary = seq_seed_dict[name_seq]
+                    except KeyError:
+                        # The seq is in no seed.
+                        continue
+                    seed_placements_dict[seed].append((seq_order, summary, start, stop, cigar))
+
+                for seed_placements in seed_placements_dict.values():
+                    if len(seed_placements) == 1:
+                        continue
+
+                    # The start is None if M does not count the reads of T.
+                    counted_placements = [placement for placement in seed_placements if placement[2] is not None]
+                    if not counted_placements:
+                        continue
+
+                    read_count, string_T = T_info_dict[name_T]
+                    counted_placements.sort(key=lambda placement: placement[0])
+                    for _, summary, start, stop, cigar in counted_placements[1: ]:
+                        self.remove_placed_reads(summary, start, stop, cigar, string_T, read_count)
+                        removed_read_count += read_count
+
+                    if len(seed_placements) < len(placements):
+                        continue
+                    if any(isinstance(summary, ModifiedSequenceSummary) and summary.has_removed_Nb
+                           for _, summary, _, _, _ in seed_placements):
+                        continue
+                    _, summary, start, stop, cigar = counted_placements[0]
+                    self.remove_placed_reads(summary, start, stop, cigar, string_T, read_count, make_specific=True)
+                    specific_read_count += read_count
+
+        return unplaced_sample_ids, removed_read_count, specific_read_count
+
+
+    def remove_placed_reads(self, summary, start, stop, cigar, string_T, read_count, make_specific=False):
+        """Remove the reads of a T from the nonspecific coverage of a Nu or M in a seed, and add
+        them to its specific coverage if requested.
+
+        The start and stop of T are positions of the seq in the tRNA-seq database. The seq may have
+        been extended or cut at its 5' end to fit the seed, which shifts these positions. If there
+        is no CIGAR string, T has no indels and its 3' end is at the stop.
+
+        M has the coverage of each nt at substitution positions. At other positions, all coverage is
+        assigned to the nt of the consensus seq. M also counts the reads with each indel."""
+        is_M = isinstance(summary, ModifiedSequenceSummary)
+        if is_M:
+            db_string = summary.db_consensus_string
+            sub_positions = set(summary.sub_positions)
+        else:
+            db_string = summary.db_string
+            sub_positions = set()
+        spec_nt_covs_dict = summary.spec_nt_covs_dict
+        nonspec_nt_covs_dict = summary.nonspec_nt_covs_dict
+        offset = len(nonspec_nt_covs_dict['A']) - len(db_string)
+
+        if cigar is None:
+            cigar = f'{len(string_T) - (stop - start)}S{stop - start}M'
+        pos_T = 0
+        pos_db = start
+        for length, operation in re.findall(r'(\d+)([SMID])', cigar):
+            length = int(length)
+            # Positions and indels cut from the 5' end of the seq in the seed are skipped.
+            seed_pos = pos_db + offset
+            if operation == 'M':
+                for index in range(max(-seed_pos, 0), length):
+                    nt = string_T[pos_T + index] if seed_pos + index in sub_positions else db_string[pos_db + index]
+                    nonspec_nt_covs_dict[nt][seed_pos + index] -= read_count
+                    if make_specific:
+                        spec_nt_covs_dict[nt][seed_pos + index] += read_count
+            elif operation == 'I' and seed_pos > 0:
+                # M records an insertion at the position of the nt on its 5' side.
+                insertions = list(zip(summary.insert_starts, summary.insert_strings))
+                insert_index = insertions.index((seed_pos - 1, string_T[pos_T: pos_T + length]))
+                summary.nonspec_insert_covs[insert_index] -= read_count
+                if make_specific:
+                    summary.spec_insert_covs[insert_index] += read_count
+            elif operation == 'D' and seed_pos >= 0:
+                deletions = list(zip(summary.del_starts, summary.del_lengths))
+                del_index = deletions.index((seed_pos, length))
+                summary.nonspec_del_covs[del_index] -= read_count
+                if make_specific:
+                    summary.spec_del_covs[del_index] += read_count
+
+            if operation != 'D':
+                pos_T += length
+            if operation in 'MD':
+                pos_db += length
+
+        if not is_M:
+            seed_start = max(start + offset, 0)
+            seed_stop = stop + offset
+            if seed_stop > seed_start:
+                summary.nonspec_covs[seed_start: seed_stop] -= read_count
+                if make_specific:
+                    summary.spec_covs[seed_start: seed_stop] += read_count
+                    # The mean excludes positions added to the 5' end of Nu in the seed.
+                    summary.mean_spec_cov = summary.spec_covs[-len(summary.string): ].mean()
 
 
     def elongate_modified_sequence_fiveprime(self, summary_M, elongation_5prime):
@@ -6234,7 +7139,6 @@ class DatabaseMerger(object):
             except TypeError:
                 new_feature_dict[feature] = (feature_index[0] - reduction_5prime, feature_index[1] - reduction_5prime)
         summary_N.feature_dict = new_feature_dict
-        summary_N.feature_threshold_start -= reduction_5prime
 
         summary_N.spec_covs = summary_N.spec_covs[reduction_5prime: ]
         summary_N.nonspec_covs = summary_N.nonspec_covs[reduction_5prime: ]
@@ -6254,15 +7158,15 @@ class DatabaseMerger(object):
             self.shorten_normalized_sequence_fiveprime(summary_Nb, reduction_5prime)
 
         sub_positions = summary_M.sub_positions - reduction_5prime
-        summary_M.sub_positions = sub_positions[np.where(sub_positions >= 0)[0][0]: ]
+        summary_M.sub_positions = sub_positions[sub_positions >= 0]
 
         # The following indel adjustments are very crude because Ni are not currently tracked.
         if summary_M.insert_starts.size:
             insert_starts = summary_M.insert_starts - reduction_5prime
-            new_insert_starts = np.where(insert_starts >= 0)[0]
-            summary_M.insert_starts = new_insert_starts
-            if new_insert_starts.size:
-                first_retained_insert_index = new_insert_starts[0]
+            retained_insert_indices = np.where(insert_starts >= 0)[0]
+            summary_M.insert_starts = insert_starts[retained_insert_indices]
+            if retained_insert_indices.size:
+                first_retained_insert_index = retained_insert_indices[0]
                 summary_M.insert_strings = summary_M.insert_strings[first_retained_insert_index: ]
                 summary_M.spec_insert_covs = summary_M.spec_insert_covs[first_retained_insert_index: ]
                 summary_M.nonspec_insert_covs = summary_M.nonspec_insert_covs[first_retained_insert_index: ]
@@ -6273,10 +7177,10 @@ class DatabaseMerger(object):
 
         if summary_M.del_starts.size:
             del_starts = summary_M.del_starts - reduction_5prime
-            new_del_starts = np.where(del_starts >= 0)[0]
-            summary_M.del_starts = new_del_starts
-            if new_del_starts.size:
-                first_retained_del_index = new_del_starts[0]
+            retained_del_indices = np.where(del_starts >= 0)[0]
+            summary_M.del_starts = del_starts[retained_del_indices]
+            if retained_del_indices.size:
+                first_retained_del_index = retained_del_indices[0]
                 summary_M.del_lengths = summary_M.del_lengths[first_retained_del_index: ]
                 summary_M.spec_del_covs = summary_M.spec_del_covs[first_retained_del_index: ]
                 summary_M.nonspec_del_covs = summary_M.nonspec_del_covs[first_retained_del_index: ]
@@ -6285,14 +7189,13 @@ class DatabaseMerger(object):
                 summary_M.spec_del_covs = np.zeros(0, dtype=int)
                 summary_M.nonspec_del_covs = np.zeros(0, dtype=int)
 
-        # Find the nt coverages of M from the Nb remaining in M.
-        seq_length = summary_M.spec_nt_covs_dict['A'].size - reduction_5prime
-        summary_M.spec_nt_covs_dict = spec_nt_covs_dict = {nt: np.zeros(seq_length, int) for nt in UNAMBIG_NTS}
-        summary_M.nonspec_nt_covs_dict = nonspec_nt_covs_dict = {nt: np.zeros(seq_length, int) for nt in UNAMBIG_NTS}
-        for summary_Nb in summary_M.summaries_Nb:
-            for nt in UNAMBIG_NTS:
-                spec_nt_covs_dict[nt] += summary_Nb.spec_nt_covs_dict[nt]
-                nonspec_nt_covs_dict[nt] += summary_Nb.nonspec_nt_covs_dict[nt]
+        # The nt coverages of M include those of Ni, so cut them rather than summing those of the
+        # remaining Nb. The coverages of Nb removed from M have already been subtracted.
+        spec_nt_covs_dict = summary_M.spec_nt_covs_dict
+        nonspec_nt_covs_dict = summary_M.nonspec_nt_covs_dict
+        for nt in UNAMBIG_NTS:
+            spec_nt_covs_dict[nt] = spec_nt_covs_dict[nt][reduction_5prime: ]
+            nonspec_nt_covs_dict[nt] = nonspec_nt_covs_dict[nt][reduction_5prime: ]
         summary_M.spec_covs = sum(spec_nt_covs_dict.values())
         summary_M.nonspec_covs = sum(nonspec_nt_covs_dict.values())
 
@@ -6761,46 +7664,27 @@ class DatabaseMerger(object):
     def set_sample_abundances(self):
         """For each sample, and for specific and nonspecific coverages, abundance is defined as the
         mean coverage of the seed divided by the mean total coverage of the sample across all
-        seeds."""
+        seeds. It is zero if the sample has no coverage in any of the seeds."""
         for seed in self.seeds:
             sample_spec_abund_dict = {}
             sample_nonspec_abund_dict = {}
             sample_summed_abund_dict = {}
             for sample_id in self.trnaseq_db_sample_ids:
-                sample_spec_abund_dict[sample_id] = seed.sample_mean_spec_cov_dict[sample_id] / self.sample_overall_mean_spec_cov_dict[sample_id]
-                sample_nonspec_abund_dict[sample_id] = seed.sample_mean_nonspec_cov_dict[sample_id] / self.sample_overall_mean_nonspec_cov_dict[sample_id]
-                sample_summed_abund_dict[sample_id] = seed.sample_mean_summed_cov_dict[sample_id] / self.sample_overall_mean_summed_cov_dict[sample_id]
+                overall_mean_spec_cov = self.sample_overall_mean_spec_cov_dict[sample_id]
+                overall_mean_nonspec_cov = self.sample_overall_mean_nonspec_cov_dict[sample_id]
+                overall_mean_summed_cov = self.sample_overall_mean_summed_cov_dict[sample_id]
+                sample_spec_abund_dict[sample_id] = (
+                    seed.sample_mean_spec_cov_dict[sample_id] / overall_mean_spec_cov
+                    if overall_mean_spec_cov else 0)
+                sample_nonspec_abund_dict[sample_id] = (
+                    seed.sample_mean_nonspec_cov_dict[sample_id] / overall_mean_nonspec_cov
+                    if overall_mean_nonspec_cov else 0)
+                sample_summed_abund_dict[sample_id] = (
+                    seed.sample_mean_summed_cov_dict[sample_id] / overall_mean_summed_cov
+                    if overall_mean_summed_cov else 0)
             seed.sample_spec_abund_dict = sample_spec_abund_dict
             seed.sample_nonspec_abund_dict = sample_nonspec_abund_dict
             seed.sample_summed_abund_dict = sample_summed_abund_dict
-
-
-    def set_sample_normalization_multipliers(self):
-        """Set a normalization constant for each sample to scale their coverages, allowing the
-        relative abundance of seeds in a sample to be compared between samples. Normalization is
-        based on the total specific coverage of each sample -- one can imagine other ways of doing
-        this, including use of summed specific and nonspecific coverage, but this would require
-        deconvoluting the multiple representation of nonspecific reads."""
-        sample_normalization_multiplier_dict = {}
-        min_total_spec_cov = min([v for v in self.sample_total_spec_cov_dict.values()])
-        for sample_id, total_spec_cov in self.sample_total_spec_cov_dict.items():
-            sample_normalization_multiplier_dict[sample_id] = min_total_spec_cov / total_spec_cov
-        self.sample_normalization_multiplier_dict = sample_normalization_multiplier_dict
-
-
-    def set_sample_normalized_mean_Q2Q3_coverages(self):
-        """Scale mean coverages for comparison across samples."""
-        for seed in self.seeds:
-            sample_normalized_mean_Q2Q3_spec_cov_dict = {}
-            sample_normalized_mean_Q2Q3_nonspec_cov_dict = {}
-            sample_normalized_mean_Q2Q3_summed_cov_dict = {}
-            for sample_id in self.trnaseq_db_sample_ids:
-                sample_normalized_mean_Q2Q3_spec_cov_dict[sample_id] = seed.sample_mean_Q2Q3_spec_cov_dict[sample_id] * self.sample_normalization_multiplier_dict[sample_id]
-                sample_normalized_mean_Q2Q3_nonspec_cov_dict[sample_id] = seed.sample_mean_Q2Q3_nonspec_cov_dict[sample_id] * self.sample_normalization_multiplier_dict[sample_id]
-                sample_normalized_mean_Q2Q3_summed_cov_dict[sample_id] = seed.sample_mean_Q2Q3_summed_cov_dict[sample_id] * self.sample_normalization_multiplier_dict[sample_id]
-            seed.sample_normalized_mean_Q2Q3_spec_cov_dict = sample_normalized_mean_Q2Q3_spec_cov_dict
-            seed.sample_normalized_mean_Q2Q3_nonspec_cov_dict = sample_normalized_mean_Q2Q3_nonspec_cov_dict
-            seed.sample_normalized_mean_Q2Q3_summed_cov_dict = sample_normalized_mean_Q2Q3_summed_cov_dict
 
 
     def set_sample_detections(self):
@@ -6817,48 +7701,6 @@ class DatabaseMerger(object):
             seed.sample_spec_detection_dict = sample_spec_detection_dict
             seed.sample_nonspec_detection_dict = sample_nonspec_detection_dict
             seed.sample_summed_detection_dict = sample_summed_detection_dict
-
-
-    def set_sample_relative_abundances(self):
-        """Relative abundance represents the coverage of the seed in one sample relative to the
-        total coverage of the seed across samples -- relative abundances sum to one across
-        samples."""
-        np.seterr(invalid='ignore')
-        for seed in self.seeds:
-            sample_spec_rel_abund_dict = {}
-            sample_nonspec_rel_abund_dict = {}
-            sample_summed_rel_abund_dict = {}
-            pansample_normalized_mean_Q2Q3_spec_cov = sum(seed.sample_normalized_mean_Q2Q3_spec_cov_dict.values())
-            pansample_normalized_mean_Q2Q3_nonspec_cov = sum(seed.sample_normalized_mean_Q2Q3_nonspec_cov_dict.values())
-            pansample_normalized_mean_Q2Q3_summed_cov = sum(seed.sample_normalized_mean_Q2Q3_summed_cov_dict.values())
-            for sample_id in self.trnaseq_db_sample_ids:
-                sample_spec_rel_abund_dict[sample_id] = seed.sample_normalized_mean_Q2Q3_spec_cov_dict[sample_id] / pansample_normalized_mean_Q2Q3_spec_cov
-                sample_nonspec_rel_abund_dict[sample_id] = seed.sample_normalized_mean_Q2Q3_nonspec_cov_dict[sample_id] / pansample_normalized_mean_Q2Q3_nonspec_cov
-                sample_summed_rel_abund_dict[sample_id] = seed.sample_normalized_mean_Q2Q3_summed_cov_dict[sample_id] / pansample_normalized_mean_Q2Q3_summed_cov
-            seed.sample_spec_rel_abund_dict = sample_spec_rel_abund_dict
-            seed.sample_nonspec_rel_abund_dict = sample_nonspec_rel_abund_dict
-            seed.sample_summed_rel_abund_dict = sample_summed_rel_abund_dict
-        np.seterr(invalid='warn')
-
-
-    def set_sample_max_normalized_ratios(self):
-        """The max normalized coverage ratio represents the coverage of the seed in one sample
-        relative to the max coverage amongst the samples -- one sample will always have a value
-        equal to 1."""
-        for seed in self.seeds:
-            sample_spec_max_normalized_ratio_dict = {}
-            sample_nonspec_max_normalized_ratio_dict = {}
-            sample_summed_max_normalized_ratio_dict = {}
-            max_normalized_mean_Q2Q3_spec_cov = max(seed.sample_normalized_mean_Q2Q3_spec_cov_dict.values())
-            max_normalized_mean_Q2Q3_nonspec_cov = max(seed.sample_normalized_mean_Q2Q3_nonspec_cov_dict.values())
-            max_normalized_mean_Q2Q3_summed_cov = max(seed.sample_normalized_mean_Q2Q3_summed_cov_dict.values())
-            for sample_id in self.trnaseq_db_sample_ids:
-                sample_spec_max_normalized_ratio_dict[sample_id] = seed.sample_normalized_mean_Q2Q3_spec_cov_dict[sample_id] / max_normalized_mean_Q2Q3_spec_cov if max_normalized_mean_Q2Q3_spec_cov else 0
-                sample_nonspec_max_normalized_ratio_dict[sample_id] = seed.sample_normalized_mean_Q2Q3_nonspec_cov_dict[sample_id] / max_normalized_mean_Q2Q3_nonspec_cov if max_normalized_mean_Q2Q3_nonspec_cov else 0
-                sample_summed_max_normalized_ratio_dict[sample_id] = seed.sample_normalized_mean_Q2Q3_summed_cov_dict[sample_id] / max_normalized_mean_Q2Q3_summed_cov if max_normalized_mean_Q2Q3_summed_cov else 0
-            seed.sample_spec_max_normalized_ratio_dict = sample_spec_max_normalized_ratio_dict
-            seed.sample_nonspec_max_normalized_ratio_dict = sample_nonspec_max_normalized_ratio_dict
-            seed.sample_summed_max_normalized_ratio_dict = sample_summed_max_normalized_ratio_dict
 
 
     def set_variable_nucleotides_table_entries(self):
@@ -6942,7 +7784,8 @@ class DatabaseMerger(object):
 
                     nonspec_cov = (nonspec_covs[insert_start] + nonspec_covs[insert_start + 1]) / 2
                     insert_freq = 1 if nonspec_cov == 0 else insert_nonspec_cov / nonspec_cov
-                    if insert_freq >= min_indel_fraction:
+                    # Leave out insertions found only in specific reads.
+                    if insert_nonspec_cov > 0 and insert_freq >= min_indel_fraction:
                         nonspec_entries.append((sample_id,
                                                 seed.name + '_split_00001',
                                                 insert_start,
@@ -7007,7 +7850,8 @@ class DatabaseMerger(object):
 
                     nonspec_cov = nonspec_covs[del_start: del_start + del_length].mean()
                     del_freq = 1 if nonspec_cov == 0 else del_nonspec_cov / nonspec_cov
-                    if del_freq >= min_indel_fraction:
+                    # Leave out deletions found only in specific reads.
+                    if del_nonspec_cov > 0 and del_freq >= min_indel_fraction:
                         nonspec_entries.append((sample_id,
                                                 seed.name + '_split_00001',
                                                 del_start,
@@ -7367,13 +8211,14 @@ class ResultTabulator(object):
         if self.contigs_db_info.variant != 'trnaseq':
             raise ConfigError("The input contigs database is not of the `trnaseq` variant...")
 
-        self.spec_profile_db_info = DBInfo(self.spec_profile_db_path, expecting='profile')
-        self.nonspec_profile_db_info = DBInfo(self.nonspec_profile_db_path, expecting='profile') if self.nonspec_profile_db_path else None
+        DBInfo(self.spec_profile_db_path, expecting='profile')
+        if self.nonspec_profile_db_path:
+            DBInfo(self.nonspec_profile_db_path, expecting='profile')
         self.spec_aux_db_path = os.path.join(os.path.dirname(self.spec_profile_db_path), 'AUXILIARY-DATA.db')
-        self.spec_aux_db_info = DBInfo(self.spec_aux_db_path, expecting='auxiliary data for coverages')
+        DBInfo(self.spec_aux_db_path, expecting='auxiliary data for coverages')
         self.nonspec_aux_db_path = os.path.join(os.path.dirname(self.nonspec_profile_db_path), 'AUXILIARY-DATA.db') if self.nonspec_profile_db_path else None
         if self.nonspec_aux_db_path:
-            nonspec_aux_db_info = DBInfo(self.nonspec_aux_db_path, expecting='auxiliary data for coverages')
+            DBInfo(self.nonspec_aux_db_path, expecting='auxiliary data for coverages')
 
         filesnpaths.is_output_dir_writable(self.out_dir)
 
@@ -7532,7 +8377,9 @@ class ResultTabulator(object):
         get_meta_value = spec_profile_db.db.get_meta_value
         self.sample_names = sample_names = get_meta_value('samples').split(', ')
         sample_total_mean_spec_covs = tuple(map(float, get_meta_value('sample_total_mean_specific_coverage').split(', ')))
-        sample_total_discriminator_spec_covs = tuple(map(int, get_meta_value('sample_total_discriminator_specific_coverage').split(', ')))
+        # With one sample, the value is a single number, which must stay a string to be split.
+        sample_total_discriminator_spec_covs = tuple(map(int, get_meta_value(
+            'sample_total_discriminator_specific_coverage', try_as_type_int=False).split(', ')))
         mean_spec_cov_df = spec_profile_db.db.get_table_as_dataframe('mean_coverage_contigs', error_if_no_data=False)
         # zero-coverage contigs are stored in a separate table since profile db v42
         if 'zero_coverage_contigs' in spec_profile_db.db.get_table_names():
@@ -7610,8 +8457,11 @@ class ResultTabulator(object):
         sample_rel_discriminator_spec_cov_dict = {}
         for contig_name, contig_df in spec_aux_df.groupby('contig_name'):
             spec_covs_dict[contig_name] = dict(zip(contig_df['sample_name'], contig_df['coverages']))
-            sample_rel_discriminator_spec_cov_dict[contig_name] = tuple([round(covs[-1] / total_discriminator_cov, 8) for covs, total_discriminator_cov
-                                                                         in zip(contig_df['coverages'], sample_total_discriminator_spec_covs)])
+            # The total is zero if the sample has no coverage in any of the seeds.
+            sample_rel_discriminator_spec_cov_dict[contig_name] = tuple([
+                round(covs[-1] / total_discriminator_cov, 8) if total_discriminator_cov else 0.0
+                for covs, total_discriminator_cov
+                in zip(contig_df['coverages'], sample_total_discriminator_spec_covs)])
 
         if do_nonspec:
             nonspec_covs_dict = {}
@@ -7683,16 +8533,18 @@ class ResultTabulator(object):
                 t_domain, t_phylum, t_class, t_order, t_family, t_genus, t_species, t_percent_id = ('', ) * 8
 
             sample_mean_spec_covs = mean_spec_cov_dict[contig_name]
-            sample_rel_mean_spec_covs = [round(mean_spec_cov / total_mean_spec_cov, 8) for mean_spec_cov, total_mean_spec_cov
-                                         in zip(sample_mean_spec_covs, sample_total_mean_spec_covs)]
+            sample_rel_mean_spec_covs = [
+                round(mean_spec_cov / total_mean_spec_cov, 8) if total_mean_spec_cov else 0.0
+                for mean_spec_cov, total_mean_spec_cov
+                in zip(sample_mean_spec_covs, sample_total_mean_spec_covs)]
             sample_rel_discriminator_spec_covs = sample_rel_discriminator_spec_cov_dict[contig_name]
 
             if do_nonspec:
                 sample_mean_nonspec_covs = mean_nonspec_cov_dict[contig_name]
 
-            contig_spec_covs_dict = {sample_name: iter(covs) for sample_name, covs in spec_covs_dict[contig_name].items()}
+            contig_spec_covs_dict = spec_covs_dict[contig_name]
             if do_nonspec:
-                contig_nonspec_covs_dict = {sample_name: iter(covs) for sample_name, covs in nonspec_covs_dict[contig_name].items()}
+                contig_nonspec_covs_dict = nonspec_covs_dict[contig_name]
             sample_range = range(len(contig_spec_covs_dict))
             spec_contig_output_rows = []
             for sample_name, mean_spec_cov, rel_mean_cov, rel_discriminator_cov in zip(sample_names,
@@ -7762,11 +8614,13 @@ class ResultTabulator(object):
                     feature_ordinal_max_stop = ordinal_extremum
                     for ordinal_index, seq_index in enumerate(range(feature_start_in_seq, feature_stop_in_seq + 1)):
                         if seq_index >= 0:
-                            for sample_num, spec_cov_iter in enumerate(contig_spec_covs_dict.values()):
-                                tabulated_contig_spec_covs[sample_num].append(next(spec_cov_iter))
+                            for sample_num, spec_covs in enumerate(contig_spec_covs_dict.values()):
+                                tabulated_contig_spec_covs[sample_num].append(spec_covs[seq_index])
                             if do_nonspec:
-                                for sample_num, nonspec_cov_iter in enumerate(contig_nonspec_covs_dict.values()):
-                                    tabulated_contig_nonspec_covs[sample_num].append(next(nonspec_cov_iter))
+                                for sample_num, nonspec_covs in enumerate(
+                                    contig_nonspec_covs_dict.values()):
+                                    tabulated_contig_nonspec_covs[sample_num].append(
+                                        nonspec_covs[seq_index])
                             rank = feature_ordinal_start + ordinal_index
                             feature_coord_map[seq_index] = (reverse_ordinal_dict[rank], rank)
                         else:
@@ -7954,9 +8808,8 @@ class ResultPlotter(object):
 
         # Group 2: OPTIONAL
         self.overwrite_out_dest = A('overwrite_output_destinations')
-        # The following parameters are not currently available to the user.
+        # The following parameter is not currently available to the user.
         self.nonspec_txt_path = None
-        self.cov_cutoff = 1
 
         if not self.contigs_db_path:
             raise ConfigError("Please provide the path to a `trnaseq`-variant contigs database using `--contigs-db` or `-c`.")
@@ -8311,7 +9164,6 @@ class ResultPlotter(object):
     def print_formatting_options(self):
         self.run.warning("", header="FORMAT OPTIONS", lc='green')
         info_single = self.run.info_single
-        DEFAULT_FORMAT_PARAM_DICT = self.DEFAULT_FORMAT_PARAM_DICT
         info_single("The name and default value of the option is given.", mc='magenta', level=1)
         for param, value in self.DEFAULT_FORMAT_PARAM_DICT.items():
             info_single(f"{param}, {value}", mc='yellow', level=2)
@@ -8345,9 +9197,8 @@ class ResultPlotter(object):
 
         sample_spec_gb = spec_df.groupby(('sample_name', '', ''))
         sample_mod_gb = mod_df.groupby('sample_name')
-        sample_nonspec_gb = nonspec_df.groupby(('sample_name', '', '')) if self.nonspec_txt_path else None
 
-        fig = plt.figure(1)
+        plt.figure(1)
         num_samples = self.num_samples
         GridSpec(num_samples, 1)
 
@@ -8363,7 +9214,6 @@ class ResultPlotter(object):
 
         format_param_dict = self.format_param_dict
         cov_index = self.cov_index
-        cov_cutoff = self.cov_cutoff
         cov_length = self.cov_length
         cov_x_values = self.cov_x_values
         cov_x_labels = self.cov_x_labels

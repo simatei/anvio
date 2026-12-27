@@ -11,7 +11,7 @@ from anvio.argparse import ArgumentParser
 from anvio.errors import ConfigError, FilesNPathsError
 
 
-__copyright__ = "Copyleft 2015-2024, The Anvi'o Project (http://anvio.org/)"
+__copyright__ = "Copyleft 2015-2026, The Anvi'o Project (http://anvio.org/)"
 __credits__ = []
 __license__ = "GPL 3.0"
 __version__ = anvio.__version__
@@ -77,7 +77,6 @@ def get_args():
     group1D.add_argument(*anvio.A('num-threads'), **anvio.K('num-threads'))
     group1D.add_argument(*anvio.A('skip-fasta-check'), **anvio.K('skip-fasta-check'))
     group1D.add_argument(*anvio.A('profiling-chunk-size'), **anvio.K('profiling-chunk-size'))
-    group1D.add_argument(*anvio.A('alignment-target-chunk-size'), **anvio.K('alignment-target-chunk-size'))
 
     group2 = parser.add_argument_group('DEFAULTS')
     group2.add_argument(*anvio.A('default-feature-param-file'), **anvio.K('default-feature-param-file'))
